@@ -1,5 +1,6 @@
 package com.kilon.agentvscreen.host
 
+import com.kilon.agentvscreen.S
 import android.app.Application
 import android.content.Context
 import com.kilon.agentvscreen.tr
@@ -56,6 +57,23 @@ object Privileged {
 
     fun isReady(): Boolean = _snapshot.value.state == ShizukuManager.State.READY
 
+    /** True when Root was authorized and intentionally stopped for on-demand sleep (or waking back up from it). */
+    fun isRootSleeping(): Boolean = via == Via.ROOT && RootBackend.isSleepingOrWaking()
+
+    /** Restart Root when it is sleeping on demand (or also from IDLE when coming back from Off). */
+    fun wakeRootIfNeeded(ctx: Context, reason: String, includeIdle: Boolean = false) {
+        if (via != Via.ROOT || RootBackend.binder?.isBinderAlive == true) return
+        val p = RootBackend.phase
+        if (p == RootBackend.Phase.SLEEPING || (includeIdle && p == RootBackend.Phase.IDLE)) {
+            RootBackend.start(ctx, reason)
+        }
+    }
+
+    internal fun setViaForTest(next: Via) {
+        via = next
+        recompute()
+    }
+
     fun refresh() {
         ShizukuManager.refresh()
         recompute()
@@ -85,19 +103,20 @@ object Privileged {
             Via.ROOT -> com.kilon.agentvscreen.core.VScreenRemoteDisplay.exec(argv, env, cwd, timeoutMs)
         }
 
-    /** The way in's name, for messages ("Shizuku 不可用" / "Root 不可用"). */
-    fun name(): String = when (via) { Via.SHIZUKU -> "Shizuku"; Via.ROOT -> "Root" }
+    /** The way in's name, for messages ("Shizuku 不可用" / "AXManager 不可用" / "Root 不可用"). */
+    fun name(): String = when (via) { Via.SHIZUKU -> ShizukuManager.providerLabel() ?: "Shizuku"; Via.ROOT -> "Root" }
 
     /** Why it is not ready and what the user does, in one sentence. */
     fun notReadyHint(): String = when (via) {
         Via.ROOT -> when (RootBackend.phase) {
-            RootBackend.Phase.STARTING -> tr("正在用 root 启动副屏服务…（第一次会弹 root 授权框）", "Starting the screen service with root… (the first time, the root manager asks)")
-            else -> RootBackend.lastError ?: tr("还没用 root 启动：在 Agent-VScreen 首页的配置里点“用 Root 启动”", "Not started with root yet: tap \"Start with root\" in Agent-VScreen's setup")
+            RootBackend.Phase.STARTING -> tr(S.privileged_starting_the_screen_service_with)
+            RootBackend.Phase.SLEEPING -> tr(S.service_control_starts_when_an_agent_uses)
+            else -> RootBackend.lastError ?: tr(S.privileged_not_started_with_root_yet)
         }
         Via.SHIZUKU -> when (ShizukuManager.snapshot.value.state) {
-            ShizukuManager.State.NOT_INSTALLED -> tr("没装 Shizuku（或 Sui）：请用户安装并启动 Shizuku，或在 App 里改用 Root", "Shizuku (or Sui) is not installed: ask the user to install and start Shizuku, or switch to root in the app")
+            ShizukuManager.State.NOT_INSTALLED -> tr(S.privileged_shizuku_or_a_compatible_fork)
             ShizukuManager.State.NOT_RUNNING -> ShizukuManager.missingBinderHint()
-            ShizukuManager.State.NEED_PERMISSION -> tr("Agent-VScreen 尚未获得 Shizuku 授权", "Agent-VScreen has no Shizuku permission yet")
+            ShizukuManager.State.NEED_PERMISSION -> tr(S.privileged_agent_vscreen_has_no_permission, name())
             ShizukuManager.State.READY -> ""
         }
     }
@@ -112,10 +131,17 @@ object Privileged {
         val next = when (via) {
             Via.SHIZUKU -> {
                 val s = ShizukuManager.snapshot.value
-                Snapshot(via, s.state, if (s.state == ShizukuManager.State.READY) (if (s.isSui) "Sui" else "Shizuku v${s.version}") else "")
+                val provider = ShizukuManager.providerLabel() ?: "Shizuku"
+                val label = when {
+                    s.state != ShizukuManager.State.READY -> ""
+                    s.isSui -> "Sui"
+                    s.version > 0 -> "$provider v${s.version}"
+                    else -> provider
+                }
+                Snapshot(via, s.state, label)
             }
             Via.ROOT -> Snapshot(via, rootState(RootBackend.phase, RootBackend.binder?.isBinderAlive == true),
-                if (RootBackend.binder != null) "Root" + if (RootBackend.uid == 2000) tr("（shell 身份）", " (as shell)") else "" else "")
+                if (RootBackend.binder != null) "Root" + if (RootBackend.uid == 2000) tr(S.privileged_as_shell) else "" else "")
         }
         val prev = _snapshot.value
         _snapshot.value = next
@@ -129,7 +155,7 @@ object Privileged {
     internal fun rootState(phase: RootBackend.Phase, alive: Boolean): ShizukuManager.State = when {
         alive -> ShizukuManager.State.READY
         phase == RootBackend.Phase.NO_SU -> ShizukuManager.State.NOT_INSTALLED
-        phase == RootBackend.Phase.STARTING || phase == RootBackend.Phase.FAILED -> ShizukuManager.State.NOT_RUNNING
+        phase == RootBackend.Phase.STARTING || phase == RootBackend.Phase.FAILED || phase == RootBackend.Phase.SLEEPING -> ShizukuManager.State.NOT_RUNNING
         else -> ShizukuManager.State.NEED_PERMISSION
     }
 }

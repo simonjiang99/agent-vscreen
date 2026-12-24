@@ -47,11 +47,16 @@ object Change {
         val r = VPixels.clip(region ?: Rect(0, 0, a.width, a.height), a.width, a.height)
         if (r.width() <= 0 || r.height() <= 0) return -1.0
         var n = 0; var diff = 0
+        // 2.0.3-beta2 (#83): one row read per sampled row instead of two getPixel calls per sample.
+        val w = r.width()
+        val rowA = IntArray(w); val rowB = IntArray(w)
         var y = r.top
         while (y < r.bottom) {
+            a.getPixels(rowA, 0, w, r.left, y, w, 1)
+            b.getPixels(rowB, 0, w, r.left, y, w, 1)
             var x = r.left
             while (x < r.right) {
-                if (skip.isEmpty() || skip.none { it.contains(x, y) }) { n++; if (differs(a.getPixel(x, y), b.getPixel(x, y))) diff++ }
+                if (skip.isEmpty() || skip.none { it.contains(x, y) }) { n++; if (differs(rowA[x - r.left], rowB[x - r.left])) diff++ }
                 x += 2
             }
             y += 2
@@ -84,6 +89,34 @@ object Change {
         return best
     }
     const val LOCAL_CHANGED = 0.2
+
+    /** Identity-sensitive observations cannot tolerate sampling, a small edit or an unknown frame. */
+    internal fun identical(a: Bitmap, b: Bitmap?): Boolean =
+        b != null && !a.isRecycled && !b.isRecycled && (a === b || runCatching { a.sameAs(b) }.getOrDefault(false))
+
+    /**
+     * 2.1.0-beta1: every pixel inside [regions] is the same, and the rest of the picture changed no more than
+     * [rest]. A result field's own boxes may not change at all; a clock or a spinner elsewhere on the page may.
+     * 2.1.0-beta2: [skip] (areas that keep moving by themselves) is left out of the rest; never out of [regions].
+     */
+    internal fun identicalIn(
+        a: Bitmap, b: Bitmap?, regions: List<Rect>, rest: Double = Level.SETTLED.max, skip: List<Rect> = emptyList(),
+    ): Boolean {
+        if (b == null || a.isRecycled || b.isRecycled || a.width != b.width || a.height != b.height) return false
+        if (a === b) return true
+        for (region in regions) {
+            val r = VPixels.clip(region, a.width, a.height)
+            if (r.width() <= 0 || r.height() <= 0) return false
+            val w = r.width()
+            val rowA = IntArray(w); val rowB = IntArray(w)
+            for (y in r.top until r.bottom) {
+                a.getPixels(rowA, 0, w, r.left, y, w, 1)
+                b.getPixels(rowB, 0, w, r.left, y, w, 1)
+                if (!rowA.contentEquals(rowB)) return false
+            }
+        }
+        return ratio(a, b, skip = regions + skip).let { it >= 0.0 && it <= rest }
+    }
 
     /** [a] and [b] are the same at [level] (false when they cannot be compared). */
     fun same(a: Bitmap?, b: Bitmap?, level: Level, region: Rect? = null, skip: List<Rect> = emptyList()): Boolean =

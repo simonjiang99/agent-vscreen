@@ -1,5 +1,7 @@
 package com.kilon.agentvscreen.host
 
+import com.kilon.agentvscreen.core.Clock
+import com.kilon.agentvscreen.S
 import android.content.Context
 import com.kilon.agentvscreen.tr
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -96,7 +98,7 @@ internal class TunnelProcess(private val tag: String, private val thread: String
     private fun supervise(g: Int, launch: (Int) -> ProcessBuilder?, onLine: (String) -> Unit, onStarted: (Int) -> Unit, onEnded: (Int) -> Boolean) {
         var restarts = 0
         while (live(g)) {
-            val t0 = System.currentTimeMillis()
+            val t0 = Clock.monoMs()
             var fatal = false
             runCatching {
                 val pb = launch(g) ?: return
@@ -111,7 +113,7 @@ internal class TunnelProcess(private val tag: String, private val thread: String
             }.onFailure { e -> AppLogger.warning(tag, "client: ${e.javaClass.simpleName}: ${e.message}") }
             if (!live(g)) break
             fatal = onEnded(g)
-            if (System.currentTimeMillis() - t0 > 60_000) restarts = 0
+            if (Clock.monoMs() - t0 > 60_000) restarts = 0
             val wait = if (fatal) 60_000L else (2_000L shl restarts.coerceAtMost(4)).coerceAtMost(30_000L)
             restarts++
             AppLogger.info(tag, "client ended, restarting in ${wait / 1000}s")
@@ -149,7 +151,7 @@ internal object TunnelProbe {
         code == 200 && runCatching { JSONObject(body).optString("resource") }.getOrNull() == "$base/mcp"
 
     /** A failure to connect that is not specific to a provider. */
-    fun commonError(e: Throwable): TunnelSelfTest.Failed = TunnelSelfTest.Failed(tr("自检请求没有完成", "The self-test did not complete"),
-        tr("从手机访问公网地址失败。若开着代理 VPN，它可能拦下了这次请求（不代表外部访问不了）；也可以在电脑浏览器打开 地址/.well-known/oauth-protected-resource 看是否返回内容。", "The phone could not reach its public address. A proxy VPN may have stopped this request (outside access may still work); you can also open address/.well-known/oauth-protected-resource in a browser on a computer."),
+    fun commonError(e: Throwable): TunnelSelfTest.Failed = TunnelSelfTest.Failed(tr(S.public_tunnel_the_self_test_did_not),
+        tr(S.public_tunnel_the_phone_could_not_reach),
         "${e.javaClass.simpleName}: ${e.message}")
 }

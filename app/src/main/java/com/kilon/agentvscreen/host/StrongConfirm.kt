@@ -1,5 +1,8 @@
 package com.kilon.agentvscreen.host
 
+import com.kilon.agentvscreen.core.Clock
+import com.kilon.agentvscreen.S
+import com.kilon.agentvscreen.trPair
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -60,7 +63,7 @@ object StrongConfirm {
         TODAY("today", "今天内", "Today"),
         /** 2.0.0-beta11: an elevation the user makes permanent (the agent's table changes); never for payments. */
         ALWAYS("always", "永久", "Permanently");
-        val title: String get() = tr(zh, en)
+        val title: String get() = trPair(zh, en)
         companion object { fun of(k: String?): Range = entries.firstOrNull { it.key == k } ?: ONCE }
     }
 
@@ -104,7 +107,7 @@ object StrongConfirm {
         val until: Long,
         val by: String,
     ) {
-        fun activeAt(nowMs: Long): Boolean = until == 0L || until > nowMs
+        fun activeAt(nowMs: Long): Boolean = until == 0L || (nowMs >= at && until > nowMs)
         fun json(): JSONObject = JSONObject()
             .put("risk", risk)
             .put("token", token)
@@ -142,10 +145,13 @@ object StrongConfirm {
         val reusable: Boolean = false,
         val allowHold: Boolean = true,
         val onApprove: (() -> Unit)? = null,
-        /** 2.0.0-beta7 (7.2, 7.7): public OAuth NEW_CLIENT pairing code, client name, redirect host & scope picker. */
+        /** 2.0.0-beta7 (7.2, 7.7): public OAuth NEW_CLIENT pairing code, client name, redirect host, source address & scope picker. */
         val pairingCode: String? = null,
         val publicClientName: String? = null,
         val redirectHost: String? = null,
+        val sourceAddress: String? = null,
+        /** CIMD verified domain when the OAuth client authenticated via a Client ID Metadata Document. */
+        val clientVerifiedDomain: String? = null,
         val selectableScopes: List<String> = emptyList(),
         val defaultScope: String = "look",
         val onApproveWithScope: ((String) -> Unit)? = null,
@@ -160,15 +166,22 @@ object StrongConfirm {
         val grantKey: String? = null,
         /** [Risk.LEVEL_UP]: the level the agent asks for. */
         val targetLevel: String? = null,
+        /** Sanitized button/element label read from a third-party app screen, shown explicitly attributed on the card. */
+        val screenLabel: String? = null,
     ) {
+        internal val bridgeClaim = java.util.concurrent.atomic.AtomicBoolean(false)
+        @Volatile internal var decisionDelivered = false
         @Volatile var answer: Boolean? = null
         @Volatile var answeredBy: String? = null
-        @Volatile var answeredAt: Long = 0L
+        internal val openedMonoAt = monoAt(at)
+        @Volatile internal var answeredMonoAt = 0L
+        @Volatile var answeredAt: Long = 0L // wall time for diagnostics
         @Volatile var used: Boolean = false
         /** The range the user picked when allowing. */
         @Volatile var chosenRange: Range? = null
 
-        fun liveAt(nowMs: Long): Boolean = answer == null && nowMs - at < validMs
+        internal fun remainingMs(nowMs: Long = clock()): Long = validMs - (monoAt(nowMs) - openedMonoAt)
+        fun liveAt(nowMs: Long): Boolean = answer == null && remainingMs(nowMs) > 0L
         val live: Boolean get() = liveAt(clock())
     }
 
@@ -181,7 +194,10 @@ object StrongConfirm {
     private val lastConfirmByToken = HashMap<String, Long>()
 
     @Volatile private var storageFile: File? = null
-    @Volatile internal var clock: () -> Long = { System.currentTimeMillis() }
+    private val wallClock: () -> Long = Clock::wallMs
+    @Volatile internal var clock: () -> Long = wallClock
+    // Keep the pre-existing single fake clock hook for tests of confirmation and persisted grants.
+    private fun monoAt(wall: Long = clock()): Long = if (clock === wallClock) Clock.monoMs() else wall
     @Volatile internal var waitMsOverride: Long? = null
     @Volatile internal var postNotification: Boolean = true
 
@@ -212,7 +228,7 @@ object StrongConfirm {
         val gone: List<Request>
         synchronized(lock) {
             val now = clock()
-            gone = requests.filter { it.answer == null && now - it.at >= it.validMs }
+            gone = requests.filter { it.answer == null && monoAt(now) - it.openedMonoAt >= it.validMs }
             pruneRequestsLocked(now)
             publishPendingLocked(now)
         }
@@ -524,11 +540,11 @@ object StrongConfirm {
                 risk = Risk.PUBLIC_ENABLE,
                 key = key,
                 tokenId = Tokens.MAIN,
-                tokenName = tr("本机设置", "Phone settings"),
+                tokenName = tr(S.strong_confirm_phone_settings),
                 tokenScope = "operate",
                 client = Risk.CLIENT_LOCAL,
-                commandName = tr("开启公网 MCP 接入", "Enable public MCP access"),
-                detail = tr("开启后将通过 Tailscale Funnel 提供公网 HTTPS MCP 入口", "Enables a public HTTPS MCP endpoint via Tailscale Funnel"),
+                commandName = tr(S.strong_confirm_enable_public_mcp_access),
+                detail = tr(S.strong_confirm_enables_a_public_https_mcp, PublicAccess.channel.title),
                 at = now,
                 validMs = VALID_MS,
                 reusable = false,
@@ -543,8 +559,9 @@ object StrongConfirm {
     }
 
     /**
-     * 2.0.0-beta7 (7.2, 7.7, 7.8 #5): strong confirmation (`NEW_CLIENT`) for a public OAuth pairing.
-     * Displays pairing code, client_name, redirect_uri host, and look/operate picker (never system, never hold).
+     * Public OAuth pairing strong confirmation (`NEW_CLIENT`), shown as soon as a pairing starts (or when
+     * the user opens a queued one by its code). Displays pairing code, self-reported client name, source address, redirect host,
+     * and permission level picker (never `system`, never hold-to-confirm).
      */
     fun createPublicPairingRequest(
         ctx: Context,
@@ -557,6 +574,9 @@ object StrongConfirm {
         validMs: Long,
         onApproveWithScope: (String) -> Unit,
         onDeny: () -> Unit,
+        sourceAddress: String? = null,
+        postNotify: Boolean = true,
+        clientVerifiedDomain: String? = null,
     ): Request {
         // 2.0.0-beta8 (feedback 2): the pairing card offers levels; operate in the OAuth grant opens careful / free.
         val safeScopes = if ("operate" in selectableScopes) Tokens.PUBLIC_LEVELS else listOf(Tokens.LOOK)
@@ -573,7 +593,7 @@ object StrongConfirm {
                 tokenName = clientName,
                 tokenScope = "look",
                 client = "public:$clientId",
-                commandName = tr("公网 MCP 客户端配对", "Public MCP client pairing"),
+                commandName = tr(S.strong_confirm_public_mcp_client_pairing),
                 detail = redirectHost,
                 at = now,
                 validMs = validMs,
@@ -582,6 +602,8 @@ object StrongConfirm {
                 pairingCode = pairingCode,
                 publicClientName = clientName,
                 redirectHost = redirectHost,
+                sourceAddress = sourceAddress,
+                clientVerifiedDomain = clientVerifiedDomain,
                 selectableScopes = safeScopes,
                 // rainbow (P10): a default of "look" was approved without a glance and every later act failed;
                 // default to the most the client asked for that the user would usually give (Easy), shown plainly.
@@ -593,9 +615,11 @@ object StrongConfirm {
                 publishPendingLocked(now)
             }
         }
-        notify(ctx, req)
-        if (AppFront.visible) {
-            quiet("public-pairing-open") { com.kilon.agentvscreen.ui.StrongConfirmActivity.open(ctx, req.id) }
+        if (postNotify) {
+            notify(ctx, req)
+            if (AppFront.visible) {
+                quiet("public-pairing-open") { com.kilon.agentvscreen.ui.StrongConfirmActivity.open(ctx, req.id) }
+            }
         }
         return req
     }
@@ -731,15 +755,12 @@ object StrongConfirm {
                 synchronized(lock) { req.used = true; publishPendingLocked(clock()) }
                 throw ActionError(
                     "USER_DENIED",
-                    tr(
-                        "用户在手机上拒绝了确认（$zhNames）。这一步没有做。不要换一种方式再试，告诉用户你停在了这里",
-                        "The user denied confirmation on the phone ($enNames). This step was not done. Don't try another way; tell the user where you stopped",
-                    ),
+                    tr(S.strong_confirm_the_user_denied_confirmation_on, zhNames, enNames),
                 )
             }
             null -> {
                 Audit.security("strong_confirm_timeout", "id=${req.id} risk=$riskTag token=${req.tokenName} client=${req.client}")
-                val leftSec = ((req.at + req.validMs - clock()) / 1000L).coerceAtLeast(1L)
+                val leftSec = (req.remainingMs() / 1000L).coerceAtLeast(1L)
                 val risksArr = JSONArray().apply { list.forEach { put(it.name) } }
                 val data = JSONObject().put(
                     "confirm",
@@ -753,10 +774,7 @@ object StrongConfirm {
                 )
                 throw ActionError(
                     "NEEDS_CONFIRM",
-                    tr(
-                        "需要用户在手机上的 Agent-VScreen 里确认（$zhNames）。已发通知。确认后把这条命令原样重发。这一步没有做。",
-                        "The user must confirm this in Agent-VScreen on the phone ($enNames). A notification was sent. Once confirmed, resend the exact same command. This step was not done.",
-                    ),
+                    tr(S.strong_confirm_the_user_must_confirm_this, zhNames, enNames),
                     data = data,
                 )
             }
@@ -778,6 +796,7 @@ object StrongConfirm {
         pkg: String,
         waitMs: Long,
         validMs: Long,
+        screenLabel: String? = null,
     ) {
         val reusable = false
         val gKey = grantKey(kind, pkg)
@@ -795,7 +814,7 @@ object StrongConfirm {
         // Check reusable / unused recent approval first.
         synchronized(lock) {
             pruneRequestsLocked(now)
-            val prev = requests.lastOrNull { it.key == key && it.answer == true && now - it.answeredAt <= validMs && !(it.used && !it.reusable) }
+            val prev = requests.lastOrNull { it.key == key && it.answer == true && monoAt(now) - it.answeredMonoAt <= validMs && !(it.used && !it.reusable) }
             if (prev != null) {
                 prev.used = true
                 publishPendingLocked(now)
@@ -818,6 +837,7 @@ object StrongConfirm {
             strength = if (kind == Consent.MONEY) Risk.Strength.BIOMETRIC else Risk.Strength.TAP,
             ranges = Consent.rangesFor(kind),
             grantKey = gKey,
+            screenLabel = screenLabel?.let { com.kilon.agentvscreen.cmd.ScreenText.clean(it, maxLen = 40) }?.takeIf { it.isNotEmpty() },
         )
         if (created) notify(ctx, req)
         awaitRequest(req, call, waitMsOverride ?: waitMs)
@@ -830,15 +850,12 @@ object StrongConfirm {
                 synchronized(lock) { req.used = true; publishPendingLocked(clock()) }
                 throw ActionError(
                     "USER_DENIED",
-                    tr(
-                        "用户在手机上拒绝了：$title。没有做。不要换一种方式再试，告诉用户你停在了这里",
-                        "The user denied it on the phone: $title. Not done. Don't try another way; tell the user where you stopped",
-                    ),
+                    tr(S.strong_confirm_the_user_denied_it_on, title),
                 )
             }
             null -> {
                 Audit.security("strong_confirm_timeout", "id=${req.id} risk=HIGH_RISK token=${req.tokenName} client=${req.client}")
-                val leftSec = ((req.at + req.validMs - clock()) / 1000L).coerceAtLeast(1L)
+                val leftSec = (req.remainingMs() / 1000L).coerceAtLeast(1L)
                 val data = JSONObject().put(
                     "confirm",
                     JSONObject()
@@ -848,10 +865,7 @@ object StrongConfirm {
                 )
                 throw ActionError(
                     "CONFIRM_PENDING",
-                    tr(
-                        "需要用户在手机上的 Agent-VScreen 强确认页里确认：$title（$detail）。已发通知，等了 ${waitMs / 1000} 秒没有答复，这一步没有做。请用户点通知打开强确认页完成验证；${validMs / 60_000} 分钟内确认后，把这条命令原样重发一次",
-                        "The user must confirm this in Agent-VScreen's strong confirmation page: $title ($detail). A notification was sent; no answer within ${waitMs / 1000} s, so this step was not done. Ask the user to tap the notification to open strong confirmation; once confirmed (within ${validMs / 60_000} minutes), send this command again as it is",
-                    ),
+                    tr(S.strong_confirm_the_user_must_confirm_this_2, title, detail, waitMs / 1000, validMs / 60_000),
                     data = data,
                 )
             }
@@ -876,6 +890,7 @@ object StrongConfirm {
         ranges: List<Range> = listOf(Range.ONCE),
         grantKey: String? = null,
         targetLevel: String? = null,
+        screenLabel: String? = null,
     ): Pair<Request, Boolean> = synchronized(lock) {
         pruneRequestsLocked(nowMs)
         val existing = requests.lastOrNull { it.key == key && it.liveAt(nowMs) }
@@ -899,6 +914,7 @@ object StrongConfirm {
             ranges = ranges.ifEmpty { listOf(Range.ONCE) },
             grantKey = grantKey,
             targetLevel = targetLevel,
+            screenLabel = screenLabel,
         )
         requests += req
         publishPendingLocked(nowMs)
@@ -906,14 +922,12 @@ object StrongConfirm {
     }
 
     private fun awaitRequest(req: Request, call: Call?, waitMs: Long) {
-        if (waitMs <= 0L) return
-        val deadlineNs = System.nanoTime() + waitMs * 1_000_000L
+        val wait = Clock.Wait(waitMs)
         synchronized(lock) {
             while (req.answer == null && call?.cancelled != true) {
-                val leftNs = deadlineNs - System.nanoTime()
-                if (leftNs <= 0L) break
-                val leftMs = (leftNs + 999_999L) / 1_000_000L
-                lock.wait(minOf(250L, leftMs))
+                val left = wait.remainingMs(250)
+                if (left == 0L) break
+                lock.wait(left)
             }
         }
     }
@@ -927,7 +941,7 @@ object StrongConfirm {
         var holdRefusedRisk: String? = null
         var levelChange: Pair<String, String>? = null
         val req = synchronized(lock) {
-            val r = requests.firstOrNull { it.id == id && it.answer == null } ?: return false
+            val r = requests.firstOrNull { it.id == id && it.liveAt(now) } ?: return false
             if ((by == BY_HOLD && !r.allowHold) || (by == BY_TAP && r.strength != Risk.Strength.TAP)) {
                 holdRefusedRisk = r.risk.name
                 return@synchronized null
@@ -935,6 +949,7 @@ object StrongConfirm {
             r.answer = true
             r.answeredBy = by
             r.answeredAt = now
+            r.answeredMonoAt = monoAt(now)
             if (!r.tokenId.startsWith("pending:")) {
                 bumpLastConfirmLocked(r.tokenId, now)
             }
@@ -985,12 +1000,15 @@ object StrongConfirm {
         }
         if (req.onApproveWithScope != null) {
             val allowed = req.selectableScopes.filter { it in Tokens.PUBLIC_LEVELS }.ifEmpty { listOf(Tokens.LOOK) }
-            val granted = Tokens.levelOf(chosenScope)?.takeIf { it in allowed } ?: req.defaultScope.takeIf { it in allowed } ?: Tokens.LOOK
+            val choice = Tokens.levelOf(chosenScope)
+            val granted = choice?.takeIf { it in allowed } ?: req.defaultScope.takeIf { it in allowed } ?: Tokens.LOOK
             runCatching { req.onApproveWithScope.invoke(granted) }
                 .onFailure { AppLogger.warning("StrongConfirm", "onApproveWithScope failed: ${it.message}") }
         } else {
             runCatching { req.onApprove?.invoke() }.onFailure { AppLogger.warning("StrongConfirm", "onApprove failed: ${it.message}") }
         }
+        req.decisionDelivered = true
+        com.kilon.agentvscreen.api.McpTasks.phoneDecision("cfm_${req.id}")
         if (req.pairingCode != null) refreshPublicPairingNotification(ctx) else cancelNotification(ctx, req.id)
         return true
     }
@@ -1003,6 +1021,7 @@ object StrongConfirm {
             r.answer = false
             r.answeredBy = "denied"
             r.answeredAt = now
+            r.answeredMonoAt = monoAt(now)
             publishPendingLocked(now)
             lock.notifyAll()
             r
@@ -1016,6 +1035,8 @@ object StrongConfirm {
             Audit.consent(req.tokenName, "-", "${req.commandName} — ${req.detail}", "denied")
         }
         runCatching { req.onDeny?.invoke() }.onFailure { AppLogger.warning("StrongConfirm", "onDeny failed: ${it.message}") }
+        req.decisionDelivered = true
+        com.kilon.agentvscreen.api.McpTasks.phoneDecision("cfm_${req.id}")
         if (req.pairingCode != null) refreshPublicPairingNotification(ctx) else cancelNotification(ctx, req.id)
         return true
     }
@@ -1032,8 +1053,8 @@ object StrongConfirm {
 
     private fun pruneRequestsLocked(nowMs: Long) {
         requests.removeAll { r ->
-            val expiredPending = r.answer == null && nowMs - r.at >= r.validMs
-            val expiredAnswered = r.answer != null && nowMs - r.answeredAt > r.validMs
+            val expiredPending = r.answer == null && monoAt(nowMs) - r.openedMonoAt >= r.validMs
+            val expiredAnswered = r.answer != null && monoAt(nowMs) - r.answeredMonoAt > r.validMs
             expiredPending || expiredAnswered
         }
     }
@@ -1042,7 +1063,7 @@ object StrongConfirm {
     private fun publishPendingLocked(nowMs: Long) {
         val live = requests.filter { it.liveAt(nowMs) }
         _pending.value = live.sortedByDescending { it.at }
-        expiry.at(live.minOfOrNull { it.at + it.validMs }, nowMs)
+        expiry.at(live.minOfOrNull { it.openedMonoAt + it.validMs }, monoAt(nowMs))
     }
 
     private fun newId(): String {
@@ -1071,19 +1092,13 @@ object StrongConfirm {
         if (live.isEmpty()) return null
         val first = live.first()
         if (live.size == 1) {
-            val title = tr("需要确认：${first.risk.title}", "Confirm: ${first.risk.title}")
-            val body = tr(
-                "配对码 ${first.pairingCode} · ${first.publicClientName ?: first.tokenName}（${first.redirectHost ?: "-"}）。点此核对并确认。",
-                "Pairing code ${first.pairingCode} · ${first.publicClientName ?: first.tokenName} (${first.redirectHost ?: "-"}). Tap to verify and confirm.",
-            )
+            val title = tr(S.strong_confirm_confirm, first.risk.title)
+            val body = tr(S.strong_confirm_pairing_code_tap_to_verify, first.pairingCode, first.publicClientName ?: first.tokenName, first.redirectHost ?: "-")
             return Triple(title, body, first.id)
         }
         val names = live.joinToString("、") { it.publicClientName ?: it.tokenName }
-        val title = tr("有 ${live.size} 个配对请求", "${live.size} pairing requests pending")
-        val body = tr(
-            "$names 正在等待配对确认。点此逐个核对。",
-            "$names waiting for pairing confirmation. Tap to review.",
-        )
+        val title = tr(S.strong_confirm_pairing_requests_pending, live.size)
+        val body = tr(S.strong_confirm_waiting_for_pairing_confirmation_tap, names)
         return Triple(title, body, first.id)
     }
 
@@ -1100,7 +1115,7 @@ object StrongConfirm {
                 nm.createNotificationChannel(
                     NotificationChannel(
                         CHANNEL,
-                        tr("需要强确认的安全操作", "Security confirmations"),
+                        tr(S.strong_confirm_security_confirmations),
                         NotificationManager.IMPORTANCE_HIGH,
                     ),
                 )
@@ -1148,7 +1163,7 @@ object StrongConfirm {
                 nm.createNotificationChannel(
                     NotificationChannel(
                         CHANNEL,
-                        tr("需要强确认的安全操作", "Security confirmations"),
+                        tr(S.strong_confirm_security_confirmations),
                         NotificationManager.IMPORTANCE_HIGH,
                     ),
                 )
@@ -1164,18 +1179,15 @@ object StrongConfirm {
                 com.kilon.agentvscreen.ui.MainDisplay.options(),
             )
             val clientText = clientLabel(req.client)
-            val riskTitles = req.risks.joinToString(tr(" + ", " + ")) { it.title }
-            val body = tr(
-                "令牌「${req.tokenName}」· $clientText · ${req.commandName}。点此打开强确认页。",
-                "Token \"${req.tokenName}\" · $clientText · ${req.commandName}. Tap to open strong confirmation.",
-            )
+            val riskTitles = req.risks.joinToString(tr(S.strong_confirm_plus)) { it.title }
+            val body = tr(S.strong_confirm_token_tap_to_open_strong, req.tokenName, clientText, req.commandName)
             val n = NotificationCompat.Builder(ctx, CHANNEL)
                 .setSmallIcon(com.kilon.agentvscreen.R.drawable.ic_stat)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_ALARM)
                 .setAutoCancel(false)
                 .setTimeoutAfter(req.validMs)
-                .setContentTitle(tr("需要确认：$riskTitles", "Confirm: $riskTitles"))
+                .setContentTitle(tr(S.strong_confirm_confirm, riskTitles))
                 .setContentText(body)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))
                 .setContentIntent(pi)
@@ -1191,7 +1203,7 @@ object StrongConfirm {
     }
 
     fun clientLabel(client: String): String = when (client) {
-        Risk.CLIENT_LOCAL -> tr("本机", "This phone (local)")
+        Risk.CLIENT_LOCAL -> tr(S.strong_confirm_this_phone_local)
         else -> client
     }
 
@@ -1236,7 +1248,7 @@ object StrongConfirm {
             approvalList.clear()
             lastConfirmByToken.clear()
             storageFile = file
-            clock = { System.currentTimeMillis() }
+            clock = wallClock
             waitMsOverride = null
             postNotification = true
             _approvals.value = emptyList()

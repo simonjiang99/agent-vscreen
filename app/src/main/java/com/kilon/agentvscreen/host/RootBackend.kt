@@ -1,5 +1,6 @@
 package com.kilon.agentvscreen.host
 
+import com.kilon.agentvscreen.S
 import android.content.Context
 import android.os.IBinder
 import android.os.Parcel
@@ -8,6 +9,9 @@ import com.kilon.agentvscreen.BuildConfig
 import com.kilon.agentvscreen.core.RootMain
 import com.kilon.agentvscreen.core.VScreenDisplayService
 import com.kilon.agentvscreen.tr
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -29,9 +33,11 @@ object RootBackend {
     private const val SU_TIMEOUT_S = 40L
     private const val BINDER_WAIT_S = 10L
 
-    enum class Phase { IDLE, STARTING, READY, NO_SU, DENIED, FAILED }
+    enum class Phase { IDLE, SLEEPING, STARTING, READY, NO_SU, DENIED, FAILED }
 
-    @Volatile var phase = Phase.IDLE; private set
+    private val _phase = MutableStateFlow(Phase.IDLE)
+    val phaseFlow: StateFlow<Phase> = _phase.asStateFlow()
+    val phase: Phase get() = _phase.value
     @Volatile var binder: IBinder? = null; private set
     /** The service's uid: 2000 (shell, as under Shizuku in ADB mode) or 0 (root manager without `su <uid>`). */
     @Volatile var uid = -1; private set
@@ -39,34 +45,56 @@ object RootBackend {
     @Volatile var lastError: String? = null; private set
     @Volatile private var onChange: () -> Unit = {}
     @Volatile private var latch = CountDownLatch(1)
+    private val startLock = Any()
     private val starting = AtomicBoolean(false)
+    /** True while restarting from [Phase.SLEEPING] so readiness/UI do not flash a blocking error mid-wake. */
+    @Volatile private var wakingFromSleep = false
+    @Volatile private var stoppingThread: Thread? = null
     /** Restarts after an unexpected death, so a crash loop does not ask su forever. */
     private val restarts = ArrayDeque<Long>()
 
     fun init(onChange: () -> Unit) { this.onChange = onChange }
 
     private fun changed(p: Phase, error: String? = lastError) {
-        phase = p; lastError = error
+        if (p != Phase.STARTING) wakingFromSleep = false
+        _phase.value = p; lastError = error
         runCatching { onChange() }
     }
+
+    /** True when stopped for on-demand sleep (or currently waking back up from it). */
+    fun isSleepingOrWaking(): Boolean =
+        binder?.isBinderAlive != true && (phase == Phase.SLEEPING || (wakingFromSleep && (phase == Phase.STARTING || starting.get())))
+
+    /** True when a wake / connect / status call should automatically start or wait on Root. */
+    fun canAutoStart(): Boolean =
+        binder?.isBinderAlive != true && (phase == Phase.SLEEPING || phase == Phase.STARTING || starting.get())
 
     /** Start (or adopt) the root service in the background. Safe to call often: one start runs at a time. */
     fun start(ctx: Context, reason: String) {
         if (binder?.isBinderAlive == true) return
-        if (!starting.compareAndSet(false, true)) return
-        latch = CountDownLatch(1)
         val app = ctx.applicationContext
-        appCtx = app
+        val runLatch = synchronized(startLock) {
+            if (binder?.isBinderAlive == true) return
+            if (!starting.compareAndSet(false, true)) return
+            wakingFromSleep = (_phase.value == Phase.SLEEPING)
+            CountDownLatch(1).also { latch = it; appCtx = app }
+        }
         Thread({
-            try { launch(app, reason) } catch (t: Throwable) {
+            try { launch(app, reason, runLatch) } catch (t: Throwable) {
                 AppLogger.warning(TAG, "start failed: ${t.message}")
                 changed(Phase.FAILED, t.message)
-            } finally { starting.set(false) }
+            } finally {
+                starting.set(false)
+                runLatch.countDown()
+            }
         }, "vscreen-root-start").apply { isDaemon = true }.start()
     }
 
-    private fun launch(app: Context, reason: String) {
+    private fun launch(app: Context, reason: String, runLatch: CountDownLatch) {
         changed(Phase.STARTING, null)
+        // Ensure a recent on-demand stop finishes tearing down the old daemon/Gate before su checks the pid file.
+        val prevStop = synchronized(startLock) { stoppingThread }
+        prevStop?.let { runCatching { it.join(2_000L) } }
         val apk = app.applicationInfo.sourceDir
         val user = android.os.Process.myUid() / 100_000
         val script = script(app.packageName, BuildConfig.VERSION_CODE, apk, user)
@@ -74,7 +102,7 @@ object RootBackend {
             ProcessBuilder(suPath()).redirectErrorStream(true).start()
         } catch (t: java.io.IOException) {
             AppLogger.warning(TAG, "no su: ${t.message}")
-            return changed(Phase.NO_SU, tr("这台手机没有 root（找不到 su）", "This phone has no root (su not found)"))
+            return changed(Phase.NO_SU, tr(S.root_backend_this_phone_has_no_root))
         }
         val out = StringBuilder()
         val reader = Thread { runCatching { p.inputStream.bufferedReader().forEachLine { synchronized(out) { out.appendLine(it) } } } }
@@ -87,8 +115,8 @@ object RootBackend {
         AppLogger.info(TAG, "su ($reason) exit=${if (exited) p.exitValue() else "timeout"}: ${text.take(600)}")
         val verdict = verdict(exited, if (exited) p.exitValue() else -1, text)
         if (verdict != null) return changed(verdict.first, verdict.second)
-        if (!latch.await(BINDER_WAIT_S, TimeUnit.SECONDS) || binder == null) {
-            return changed(Phase.FAILED, tr("root 服务启动了但没连上 App：", "The root service started but did not reach the app: ") + text.lines().takeLast(3).joinToString(" / ").take(300))
+        if (!runLatch.await(BINDER_WAIT_S, TimeUnit.SECONDS) || binder == null) {
+            return changed(Phase.FAILED, tr(S.root_backend_the_root_service_started_but) + text.lines().takeLast(3).joinToString(" / ").take(300))
         }
     }
 
@@ -102,11 +130,11 @@ object RootBackend {
 
     /** null = the service is (being) started; otherwise why not. Pure, for tests. */
     internal fun verdict(exited: Boolean, exit: Int, out: String): Pair<Phase, String>? = when {
-        !exited -> Phase.DENIED to tr("root 管理器没有回应（授权框没处理？）：在 Magisk / KernelSU / APatch 里允许 Agent-VScreen 后再试", "The root manager did not answer (permission prompt left open?): allow Agent-VScreen in Magisk / KernelSU / APatch and try again")
+        !exited -> Phase.DENIED to tr(S.root_backend_the_root_manager_did_not)
         out.contains("AVS started") || out.contains("AVS reused") -> null
-        out.contains("AVS failed") -> Phase.FAILED to tr("root 服务没能启动：", "The root service did not start: ") + out.substringAfter("AVS failed").trim().lines().takeLast(4).joinToString(" / ").take(300)
-        else -> Phase.DENIED to tr("没有拿到 root：root 管理器拒绝了，或这台手机没有 root（su 退出码 $exit）", "No root: the root manager refused, or this phone is not rooted (su exit $exit)") +
-            (out.lines().lastOrNull { it.isNotBlank() }?.let { tr("：", ": ") + it.take(160) } ?: "")
+        out.contains("AVS failed") -> Phase.FAILED to tr(S.root_backend_the_root_service_did_not) + out.substringAfter("AVS failed").trim().lines().takeLast(4).joinToString(" / ").take(300)
+        else -> Phase.DENIED to tr(S.root_backend_no_root_the_root_manager, exit) +
+            (out.lines().lastOrNull { it.isNotBlank() }?.let { tr(S.agent_guide_colon) + it.take(160) } ?: "")
     }
 
     /**
@@ -161,7 +189,7 @@ object RootBackend {
                 if (binder === b) {
                     binder = null
                     AppLogger.warning(TAG, "root service died")
-                    changed(Phase.IDLE, tr("root 服务退出了", "The root service exited"))
+                    changed(Phase.IDLE, tr(S.root_backend_the_root_service_exited))
                     restartAfterDeath()
                 }
             }, 0)
@@ -192,21 +220,76 @@ object RootBackend {
     fun awaitBinder(): Result<IBinder> {
         binder?.takeIf { it.isBinderAlive }?.let { return Result.success(it) }
         appCtx?.let { start(it, "service call") }
-        latch.await(if (phase == Phase.STARTING || starting.get()) SU_TIMEOUT_S else 1L, TimeUnit.SECONDS)
+        val l = synchronized(startLock) { latch }
+        l.await(if (phase == Phase.STARTING || starting.get()) SU_TIMEOUT_S else 1L, TimeUnit.SECONDS)
         return binder?.takeIf { it.isBinderAlive }?.let { Result.success(it) }
-            ?: Result.failure(IllegalStateException(lastError ?: tr("root 服务未连接", "The root service is not connected")))
+            ?: Result.failure(IllegalStateException(lastError ?: tr(S.root_backend_the_root_service_is_not)))
     }
 
-    /** Stops the root service: screens released, sound given back, process gone (switching to Shizuku). */
-    fun stop() {
-        val b = binder ?: return
-        binder = null
-        Thread({
-            val d = Parcel.obtain(); val r = Parcel.obtain()
-            runCatching { b.transact(VScreenDisplayService.DESTROY_CODE, d, r, 0) } // the service exits inside: DeadObject is expected
-            d.recycle(); r.recycle()
-        }, "vscreen-root-stop").apply { isDaemon = true }.start()
-        changed(Phase.IDLE, null)
+    /**
+     * Stops the root service: screens released, sound given back, process gone.
+     * [sleeping]: true when stopped for on-demand sleep / service off so it rests in [Phase.SLEEPING]
+     * (suppressing blocking permission errors and restarting automatically on the next wake or command)
+     * instead of dropping back to [Phase.IDLE].
+     */
+    fun stop(sleeping: Boolean = false) {
+        var notify = false
+        val stopThread: Thread? = synchronized(startLock) {
+            val b = binder
+            if (b == null) {
+                if (!sleeping && _phase.value == Phase.SLEEPING) {
+                    wakingFromSleep = false
+                    _phase.value = Phase.IDLE
+                    lastError = null
+                    notify = true
+                }
+                null
+            } else {
+                binder = null
+                wakingFromSleep = false
+                _phase.value = if (sleeping) Phase.SLEEPING else Phase.IDLE
+                lastError = null
+                notify = true
+                Thread({
+                    val d = Parcel.obtain(); val r = Parcel.obtain()
+                    runCatching { b.transact(VScreenDisplayService.DESTROY_CODE, d, r, 0) } // the service exits inside: DeadObject is expected
+                    d.recycle(); r.recycle()
+                }, "vscreen-root-stop").apply { isDaemon = true; start() }.also { stoppingThread = it }
+            }
+        }
+        if (!notify) return
+        // Off the main thread, wait briefly for DESTROY_CODE to close Gate on 18765 before ApiServer rebinds directly.
+        if (stopThread != null) {
+            val onMain = runCatching { android.os.Looper.myLooper() == android.os.Looper.getMainLooper() }.getOrDefault(false)
+            if (!onMain) runCatching { stopThread.join(1_000L) }
+        }
+        runCatching { onChange() }
+    }
+
+    internal fun resetForTest(clearAppCtx: Boolean = false) {
+        synchronized(startLock) {
+            binder = null
+            uid = -1
+            lastError = null
+            wakingFromSleep = false
+            starting.set(false)
+            stoppingThread = null
+            if (clearAppCtx) appCtx = null
+            latch = CountDownLatch(1)
+            _phase.value = Phase.IDLE
+        }
+        synchronized(restarts) { restarts.clear() }
+        runCatching { onChange() }
+    }
+
+    internal fun setPhaseForTest(p: Phase, waking: Boolean = false, error: String? = null) {
+        synchronized(startLock) {
+            if (p != Phase.READY) binder = null
+            wakingFromSleep = waking
+            _phase.value = p
+            lastError = error
+        }
+        runCatching { onChange() }
     }
 
     /** su in one of the usual places, readable by apps (Magisk keeps it visible; KernelSU only for granted apps). */

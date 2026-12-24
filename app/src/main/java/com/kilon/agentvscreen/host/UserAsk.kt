@@ -1,12 +1,15 @@
 package com.kilon.agentvscreen.host
 
+import com.kilon.agentvscreen.core.Clock
+import com.kilon.agentvscreen.cmd.FieldMatch
+import com.kilon.agentvscreen.cmd.FieldTicket
+import com.kilon.agentvscreen.S
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
-import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.kilon.agentvscreen.cmd.Call
 import com.kilon.agentvscreen.tr
@@ -32,7 +35,7 @@ import java.io.File
  * answer, one wait that stops when the caller goes away. Every answer is written to the audit log.
  */
 object UserAsk {
-    enum class Kind(val key: String) { CONFIRM("confirm"), POINT("point"), AREA("area"), CHOOSE("choose"), TEXT("text"), TEACH("teach");
+    enum class Kind(val key: String) { CONFIRM("confirm"), POINT("point"), AREA("area"), FIELD("field"), CHOOSE("choose"), TEXT("text"), TEACH("teach");
         companion object { fun of(k: String?) = entries.firstOrNull { it.key == k } } }
 
     const val VALID_MS = 10 * 60_000L
@@ -44,8 +47,15 @@ object UserAsk {
               val options: List<String> = emptyList(),
               /** POINT / AREA: the picture the user answers on, and the screen size its pixels stand for. */
               val picture: File? = null, val screenW: Int = 0, val screenH: Int = 0,
-              val validMs: Long = VALID_MS) {
+              val validMs: Long = VALID_MS, internal val fieldGeneration: Long? = null) {
+        internal val fieldOwner = Call.current()?.runOwner ?: token
+        @Volatile internal var fieldTicket: FieldTicket? = null
+        internal val openedMonoAt = Clock.monoMs()
+        @Volatile internal var answeredMonoAt = 0L
+        internal fun remainingMs() = validMs - (Clock.monoMs() - openedMonoAt)
+        internal fun stampAnswer() { answeredAt = Clock.wallMs(); answeredMonoAt = Clock.monoMs() }
         /** CONFIRM: null = not answered; true = allowed; false = denied. Other kinds: true = answered ([reply]), false = declined. */
+        @Volatile internal var decisionDelivered = false
         @Volatile var answer: Boolean? = null
         @Volatile var reply: JSONObject? = null
         @Volatile var answeredAt = 0L
@@ -54,7 +64,7 @@ object UserAsk {
         val said = java.util.concurrent.CopyOnWriteArrayList<String>()
         @Volatile var saidSeen = 0
         /** Open: not answered, and within its time, or taken by a lesson under way (which has no time limit). */
-        val live: Boolean get() = answer == null && (System.currentTimeMillis() - at < validMs || id == heldId)
+        val live: Boolean get() = answer == null && (remainingMs() > 0L || id == heldId)
     }
 
     internal val lock = Object()
@@ -82,7 +92,7 @@ object UserAsk {
     fun taken(a: Ask) = bound(a)
 
     /** Republishes [open] when the earliest unanswered question runs out of time (see [ExpiryWake]). */
-    private val expiry = ExpiryWake("ask") { synchronized(lock) { prune(System.currentTimeMillis()); publish(); lock.notifyAll() } }
+    private val expiry = ExpiryWake("ask") { synchronized(lock) { prune(Clock.monoMs()); publish(); lock.notifyAll() } }
     /** When the next shown question runs out of time, or null when none is shown (tests). */
     internal val nextExpiryAt: Long? get() = expiry.dueAt
 
@@ -90,19 +100,28 @@ object UserAsk {
     private fun publish() {
         val shown = asks.filter { it.live && it.id != heldId }
         _open.value = shown
-        expiry.at(shown.minOfOrNull { it.at + it.validMs }, System.currentTimeMillis())
+        val nextOpen = shown.minOfOrNull { it.openedMonoAt + it.validMs }
+        // Answered fields are no longer in the visible queue. Expire their local anchors even
+        // when no other question or command ever arrives.
+        val nextField = asks.asSequence().filter { it.kind == Kind.FIELD && it.answer != null }
+            .minOfOrNull { it.answeredMonoAt + FieldTicket.TTL_MS }
+        expiry.at(listOfNotNull(nextOpen, nextField).minOrNull(), Clock.monoMs())
     }
 
     private fun prune(now: Long) {
-        val gone = asks.filter { !bound(it) && now - it.at > it.validMs && (it.answer == null || now - it.answeredAt > it.validMs) }
-        gone.forEach { a -> a.picture?.delete() }
+        val gone = asks.filter {
+            if (it.kind == Kind.FIELD && it.answer != null) now - it.answeredMonoAt >= FieldTicket.TTL_MS
+            else !bound(it) && now - it.openedMonoAt > it.validMs && (it.answer == null || now - it.answeredMonoAt > it.validMs)
+        }
+        gone.forEach { a -> a.fieldTicket = null; a.picture?.delete() }
         asks.removeAll(gone.toSet())
     }
 
     /** The question with [key] of [token] that is still open or answered within its validity. */
-    fun find(key: String, token: String): Ask? = synchronized(lock) {
-        prune(System.currentTimeMillis())
-        asks.lastOrNull { it.key == key && it.token == token && !(it.used && !it.reusable) }
+    fun find(key: String, token: String, fieldOwner: String? = null): Ask? = synchronized(lock) {
+        prune(Clock.monoMs())
+        asks.lastOrNull { it.key == key && it.token == token && !(it.used && !it.reusable) &&
+            (fieldOwner == null || fieldOwner == it.fieldOwner) }
     }
 
     /** Live asks of [kind], held or not. */
@@ -112,12 +131,12 @@ object UserAsk {
 
     /** Put a new question in front of the user. */
     fun create(ctx: Context, kind: Kind, key: String, title: String, detail: String, reusable: Boolean = false,
-               options: List<String> = emptyList(), picture: File? = null, screenW: Int = 0, screenH: Int = 0, validMs: Long = VALID_MS): Ask {
+               options: List<String> = emptyList(), picture: File? = null, screenW: Int = 0, screenH: Int = 0, validMs: Long = VALID_MS, fieldGeneration: Long? = null): Ask {
         val call = Call.current()
         val a = synchronized(lock) {
-            prune(System.currentTimeMillis())
+            prune(Clock.monoMs())
             Ask(++seq, kind, key, call?.tokenId ?: "main", call?.tokenName ?: "main", call?.session ?: "default",
-                title, detail, System.currentTimeMillis(), reusable, options, picture, screenW, screenH, validMs).also { asks += it; publish() }
+                title, detail, System.currentTimeMillis(), reusable, options, picture, screenW, screenH, validMs, fieldGeneration).also { asks += it; publish() }
         }
         post(ctx, a)
         return a
@@ -126,9 +145,13 @@ object UserAsk {
     /** Wait up to [waitMs] for [a] to be answered; returns early when the caller went away. True = it was answered. */
     fun await(a: Ask, waitMs: Long): Boolean {
         val call = Call.current()
-        val t0 = SystemClock.elapsedRealtime()
+        val wait = Clock.Wait(waitMs)
         synchronized(lock) {
-            while (a.answer == null && SystemClock.elapsedRealtime() - t0 < waitMs && call?.cancelled != true) lock.wait(500)
+            while (a.answer == null && call?.cancelled != true) {
+                val left = wait.remainingMs(500)
+                if (left == 0L) break
+                lock.wait(left)
+            }
         }
         return a.answer != null
     }
@@ -144,26 +167,47 @@ object UserAsk {
     fun say(ctx: Context, id: Int, text: String): Boolean {
         val a = synchronized(lock) { asks.firstOrNull { it.id == id && it.answer == null } } ?: return false
         a.said += text.trim().take(300)
-        told(ctx, a, tr("用户在示教中对你说：「${text.trim().take(300)}」（示教还在继续）", "While showing the lesson the user told you: \"${text.trim().take(300)}\" (the lesson goes on)"))
+        told(ctx, a, tr(S.user_ask_while_showing_the_lesson_the, text.trim().take(300)))
         return true
     }
 
     /** The user's answer (notification action, the card in the app, or the answer page). */
     fun answer(ctx: Context, id: Int, allow: Boolean, reply: JSONObject? = null) {
+        finishAnswer(ctx, id, allow, reply, null)
+    }
+
+    internal fun answerField(ctx: Context, id: Int, match: FieldMatch) =
+        finishAnswer(ctx, id, true, null, match)
+
+    private fun finishAnswer(ctx: Context, id: Int, allow: Boolean, reply: JSONObject?, match: FieldMatch?) {
         val a = synchronized(lock) {
-            val a = asks.firstOrNull { it.id == id && it.answer == null } ?: return
-            a.reply = reply; a.answer = allow; a.answeredAt = System.currentTimeMillis()
+            val a = asks.firstOrNull { it.id == id && it.live } ?: return
+            // Issue the handle only while accepting this exact question, before waking any waiter.
+            if (match != null) {
+                if (a.kind != Kind.FIELD) return
+                val generation = a.fieldGeneration ?: return
+                if (com.kilon.agentvscreen.core.BackgroundOperation.previewDisplayFor(a.session)?.generation != generation) return
+                val ticket = FieldTicket(id, a.fieldOwner, a.token, a.session, generation, match.rule)
+                a.fieldTicket = ticket
+                a.reply = JSONObject().put("field", match.result(ticket.id))
+            } else {
+                if (a.kind == Kind.FIELD && allow && reply?.optString("kind") != "feedback") return
+                a.reply = reply
+            }
+            a.stampAnswer(); a.answer = allow
             publish(); lock.notifyAll(); a
         }
-        com.kilon.agentvscreen.cmd.Teach.askEnded(id, if (reply?.optString("kind") == "feedback") tr("你回了一句话", "you answered in words") else null)
+        com.kilon.agentvscreen.cmd.Teach.askEnded(id, if (reply?.optString("kind") == "feedback") tr(S.user_ask_you_answered_in_words) else null)
         val what = when {
             reply?.optString("kind") == "feedback" -> "feedback"
             a.kind == Kind.CONFIRM -> if (allow) "allowed" else "denied"
             else -> if (allow) "answered ${a.kind.key}" else "declined"
         }
         Audit.consent(a.tokenName, a.session, "${a.title} — ${a.detail}", what)
-        told(ctx, a, if (allow) tr("用户已回答（${a.kind.key}）：把同一条命令再发一次取结果", "The user answered (${a.kind.key}): send the same command again for the result")
-            else tr("用户没有回答（${a.kind.key}）", "The user declined (${a.kind.key})"))
+        told(ctx, a, if (allow) tr(S.user_ask_the_user_answered_send_the, a.kind.key)
+            else tr(S.user_ask_the_user_declined, a.kind.key))
+        a.decisionDelivered = true
+        com.kilon.agentvscreen.api.McpTasks.phoneDecision("ask_${a.id}")
         quiet("ask-cancel") { ctx.getSystemService(NotificationManager::class.java)?.cancel(noteId(id)) }
     }
 
@@ -174,16 +218,17 @@ object UserAsk {
      */
     fun screenGone(ctx: Context?, reason: String) {
         val ended = synchronized(lock) {
-            val now = System.currentTimeMillis()
+            // An already approved answer can still be collected, but the selector belongs to the old display.
+            asks.filter { it.kind == Kind.FIELD }.forEach { it.fieldTicket = null }
             // The lesson's own question is left to the lesson (Teach.screenClosed: recording becomes a lesson to save,
             // getting ready ends as not shown): what was recorded does not need the screen to be saved.
-            asks.filter { it.answer == null && it.kind in setOf(Kind.POINT, Kind.AREA, Kind.TEACH) && !bound(it) }.onEach {
-                it.reply = JSONObject().put("ended", reason); it.answer = false; it.answeredAt = now
+            asks.filter { it.answer == null && it.kind in setOf(Kind.POINT, Kind.AREA, Kind.FIELD, Kind.TEACH) && !bound(it) }.onEach {
+                it.reply = JSONObject().put("ended", reason); it.stampAnswer(); it.answer = false
             }.also { if (it.isNotEmpty()) { publish(); lock.notifyAll() } }
         }
         ended.forEach { a ->
             Audit.consent(a.tokenName, a.session, "${a.title} — ${a.detail}", "ended: $reason")
-            ctx?.let { told(it, a, tr("副屏已关闭（$reason），这个请求结束了", "The background screen was closed ($reason); this request ended")) }
+            ctx?.let { told(it, a, tr(S.user_ask_the_background_screen_was_closed, reason)) }
             ctx?.let { c -> quiet("ask-ended") { c.getSystemService(NotificationManager::class.java)?.cancel(noteId(a.id)) } }
         }
     }
@@ -206,7 +251,7 @@ object UserAsk {
     fun withdraw(ctx: Context, a: Ask) {
         // The user is answering it right now (a lesson under way or waiting to be saved): it stays.
         synchronized(lock) { if (bound(a)) return; if (a.answer == null) { asks.remove(a); a.picture?.delete(); publish() } }
-        com.kilon.agentvscreen.cmd.Teach.askEnded(a.id, tr("agent 撤回了请求", "the agent withdrew it"))
+        com.kilon.agentvscreen.cmd.Teach.askEnded(a.id, tr(S.user_ask_the_agent_withdrew_it))
         quiet("ask-withdraw") { ctx.getSystemService(NotificationManager::class.java)?.cancel(noteId(a.id)) }
     }
 
@@ -217,7 +262,7 @@ object UserAsk {
      * (choose, text, confirm) keep their time: the agent may still send them again for the answer.
      */
     fun withdrawSession(ctx: Context, session: String) {
-        val gone = synchronized(lock) { asks.filter { it.session == session && it.answer == null && it.kind in setOf(Kind.TEACH, Kind.POINT, Kind.AREA) } }
+        val gone = synchronized(lock) { asks.filter { it.session == session && it.answer == null && it.kind in setOf(Kind.TEACH, Kind.POINT, Kind.AREA, Kind.FIELD) } }
         gone.forEach { withdraw(ctx, it) }
     }
 
@@ -227,7 +272,7 @@ object UserAsk {
         quiet("ask-notify") {
             val nm = ctx.getSystemService(NotificationManager::class.java) ?: return@quiet
             if (nm.getNotificationChannel(CHANNEL) == null)
-                nm.createNotificationChannel(NotificationChannel(CHANNEL, tr("需要你确认或回答的问题", "Questions that need your answer"), NotificationManager.IMPORTANCE_HIGH))
+                nm.createNotificationChannel(NotificationChannel(CHANNEL, tr(S.user_ask_questions_that_need_your_answer), NotificationManager.IMPORTANCE_HIGH))
             val b = NotificationCompat.Builder(ctx, CHANNEL)
                 .setSmallIcon(com.kilon.agentvscreen.R.drawable.ic_stat)
                 .setPriority(NotificationCompat.PRIORITY_HIGH).setCategory(NotificationCompat.CATEGORY_ALARM)
@@ -237,22 +282,23 @@ object UserAsk {
                     Intent(ctx, NoteActions::class.java).setAction(ACTION).putExtra("id", a.id).putExtra("allow", allow),
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
                 val open = Needs.open(ctx, Needs.Page.HOME, 6)
-                val body = tr("${a.detail}\n来自：${a.tokenName}（会话 ${a.session}）", "${a.detail}\nFrom: ${a.tokenName} (session ${a.session})")
-                b.setContentTitle(tr("AI 请求：${a.title}", "AI asks: ${a.title}"))
+                val body = tr(S.user_ask_from_session, a.detail, a.tokenName, a.session)
+                b.setContentTitle(tr(S.user_ask_ai_asks, a.title))
                     .setContentText(a.detail).setStyle(NotificationCompat.BigTextStyle().bigText(body))
                     .setContentIntent(open)
-                    .addAction(0, tr("拒绝", "Deny"), pi(false)).addAction(0, tr("允许", "Allow"), pi(true))
+                    .addAction(0, tr(S.ask_activity_deny), pi(false)).addAction(0, tr(S.ask_activity_allow), pi(true))
             } else {
                 val open = PendingIntent.getActivity(ctx, 9000 + a.id % 500, answerIntent(ctx, a.id), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT, com.kilon.agentvscreen.ui.MainDisplay.options())
                 val how = when (a.kind) {
-                    Kind.POINT -> tr("点开，在画面上点一下回答", "Open it and tap the picture to answer")
-                    Kind.AREA -> tr("点开，在画面上框出一块回答", "Open it and drag a box on the picture to answer")
-                    Kind.CHOOSE -> tr("点开选一个", "Open it to choose")
-                    Kind.TEACH -> tr("点开，在副屏上做一遍给它看", "Open it and do it once on the background screen")
-                    else -> tr("点开回答", "Open it to answer")
+                    Kind.POINT -> tr(S.user_ask_open_it_and_tap_the)
+                    Kind.FIELD -> tr(S.field_notify)
+                    Kind.AREA -> tr(S.user_ask_open_it_and_drag_a)
+                    Kind.CHOOSE -> tr(S.user_ask_open_it_to_choose)
+                    Kind.TEACH -> tr(S.user_ask_open_it_and_do_it)
+                    else -> tr(S.user_ask_open_it_to_answer)
                 }
-                b.setContentTitle(tr("AI 在问你：${a.title}", "The AI asks you: ${a.title}"))
-                    .setContentText(how).setStyle(NotificationCompat.BigTextStyle().bigText(tr("$how\n来自：${a.tokenName}", "$how\nFrom: ${a.tokenName}")))
+                b.setContentTitle(tr(S.user_ask_the_ai_asks_you, a.title))
+                    .setContentText(how).setStyle(NotificationCompat.BigTextStyle().bigText(tr(S.user_ask_from, how, a.tokenName)))
                     .setContentIntent(open)
             }
             nm.notify(noteId(a.id), b.build())
@@ -285,11 +331,11 @@ object UserAsk {
         if (key == null || token == null) return
         val a = synchronized(lock) {
             Ask(++seq, Kind.TEACH, key, token, tokenName ?: token, session ?: "default", title, "", System.currentTimeMillis(), true, validMs = 15 * 60_000L).also {
-                it.reply = reply; it.answer = true; it.answeredAt = System.currentTimeMillis(); asks += it; publish(); lock.notifyAll()
+                it.reply = reply; it.stampAnswer(); it.answer = true; asks += it; publish(); lock.notifyAll()
             }
         }
         Audit.consent(a.tokenName, a.session, a.title, "answered teach")
-        told(ctx, a, tr("用户存好了示教：把同一条 teach 再发一次取结果", "The user saved the lesson: send the same teach again for the result"))
+        told(ctx, a, tr(S.user_ask_the_user_saved_the_lesson))
     }
 
     /** For tests. */

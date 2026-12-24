@@ -1,5 +1,7 @@
 package com.kilon.agentvscreen.api
 
+import com.kilon.agentvscreen.core.Clock
+import com.kilon.agentvscreen.S
 import android.content.Context
 import com.kilon.agentvscreen.host.AppLogger
 import com.kilon.agentvscreen.host.HostService
@@ -42,6 +44,8 @@ class PublicServer(
      * at most it could pick its own rate-limit bucket.
      */
     private val cloudflareOrigin: Boolean = false,
+    private val gateInternal: Boolean = false,
+    private val onAuthenticatedActivity: () -> Unit = { PublicAccess.noteActivity() },
 ) {
     private val TAG = "PublicServer"
     private val pool = ThreadPoolExecutor(
@@ -51,10 +55,12 @@ class PublicServer(
         TimeUnit.SECONDS,
         SynchronousQueue(),
     ) { r -> Thread(r, "vscreen-pub-http").apply { isDaemon = true } }
+    private val listenerBudget = apiServer.admission.Listener(HttpCore.MAX_CONN)
     private val reading = LinkedHashMap<Socket, Long>()
     private val bindLock = Any()
 
     @Volatile private var server: ServerSocket? = null
+    @Volatile private var acceptHandle: com.kilon.agentvscreen.core.LoopWatchdog.Handle? = null
     @Volatile var boundPort: Int = 0; private set
     val running: Boolean get() = server?.isClosed == false
 
@@ -69,7 +75,11 @@ class PublicServer(
                 ss.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), p), 50)
                 server = ss
                 boundPort = p
-                Thread({ acceptLoop(ss) }, "vscreen-pub-accept").apply { isDaemon = true }.start()
+                acceptHandle = com.kilon.agentvscreen.core.LoopWatchdog.process.startLoop(
+                    name = "vscreen-pub-accept",
+                    critical = true,
+                    shouldRun = { !ss.isClosed },
+                ) { ctx -> acceptLoop(ss, ctx) }
                 AppLogger.info(TAG, "listening on 127.0.0.1:$p")
                 return@synchronized p
             } catch (e: Exception) {
@@ -83,14 +93,18 @@ class PublicServer(
     fun stop() = synchronized(bindLock) { stopLocked() }
 
     private fun stopLocked() {
+        acceptHandle?.stop()
+        acceptHandle = null
         quiet("PublicServer:close") { server?.close() }
         server = null
         boundPort = 0
     }
 
-    private fun acceptLoop(ss: ServerSocket) {
-        while (!ss.isClosed) {
+    private fun acceptLoop(ss: ServerSocket, ctx: com.kilon.agentvscreen.core.LoopWatchdog.LoopContext? = null) {
+        ctx?.beat()
+        while (!ss.isClosed && (ctx?.active != false)) {
             val s = try { ss.accept() } catch (_: SocketException) { break } catch (_: Exception) { continue }
+            ctx?.beat()
             var placed = try { pool.execute { serve(s) }; true } catch (_: RejectedExecutionException) { false }
             if (!placed) {
                 val victim = synchronized(reading) { reading.keys.firstOrNull()?.also { reading.remove(it) } }
@@ -108,7 +122,7 @@ class PublicServer(
                     s.soTimeout = 500
                     HttpCore.writeResponse(
                         s.getOutputStream(),
-                        ApiServer.Resp.err(503, "SERVER_BUSY", tr("同时进来的连接太多，请稍后重试", "Too many concurrent connections; retry shortly")),
+                        ApiServer.Resp.err(503, "SERVER_BUSY", tr(S.public_server_too_many_concurrent_connections_retry)),
                         apiServer.cliVersion(),
                     )
                 }
@@ -118,15 +132,18 @@ class PublicServer(
     }
 
     private fun serve(s: Socket) {
-        var afterSend: (() -> Unit)? = null
         s.use { sock ->
             runCatching {
                 sock.soTimeout = 5_000
                 val inp = BufferedInputStream(sock.getInputStream())
                 val out = sock.getOutputStream()
-                synchronized(reading) { reading[sock] = System.currentTimeMillis() }
+                if (gateInternal) {
+                    out.write(com.kilon.agentvscreen.core.Gate.ACCEPT_ACK_BYTE)
+                    out.flush()
+                }
+                synchronized(reading) { reading[sock] = Clock.monoMs() }
                 val req0 = try {
-                    HttpCore.readRequest(inp)
+                    HttpCore.readRequest(inp, sock)
                 } catch (e: HttpError) {
                     HttpCore.writeResponse(out, ApiServer.Resp.err(e.status, e.code, e.message ?: e.code), apiServer.cliVersion())
                     return
@@ -146,25 +163,35 @@ class PublicServer(
                 req.peer = sock.inetAddress
                 req.sock = sock
                 sock.soTimeout = 0
-                val resp = try {
-                    route(req)
-                } catch (t: Throwable) {
-                    AppLogger.error(TAG, "route ${req.path}", t)
-                    ApiServer.Resp.err(500, "INTERNAL_ERROR", "${t.javaClass.simpleName}: ${t.message}")
+                req.onConnection(listenerBudget) {
+                    val resp = try {
+                        route(req)
+                    } catch (t: Throwable) {
+                        AppLogger.error(TAG, "route ${req.path}", t)
+                        ApiServer.Resp.err(500, "INTERNAL_ERROR", tr(S.public_server_internal_server_error_please_retry))
+                    }
+                    try {
+                        // 2.0.4-beta5: every public reply leaves the phone through a tunnel.
+                        val wire = HttpCore.gzipFor(remote = true, acceptEncoding = req.headers["accept-encoding"], r = resp)
+                        val sent = HttpCore.writeResponse(out, wire, apiServer.cliVersion())
+                        WireStats.record(WireStats.Via.PUBLIC, resp.body.size.toLong().takeIf { resp.stream == null } ?: sent, sent,
+                            gzipped = wire !== resp, streamed = resp.stream != null)
+                    } finally {
+                        // --hold and similar hooks run only after flushing/closing. They still occupy this worker.
+                        quiet("pub-response-close") { sock.close() }
+                        resp.afterSend?.let { quiet("pub-after-send") { it() } }
+                    }
                 }
-                afterSend = resp.afterSend
-                HttpCore.writeResponse(out, resp, apiServer.cliVersion())
             }.onFailure { if (it !is SocketException && it !is java.io.IOException) AppLogger.warning(TAG, "serve: ${it.message}") }
         }
-        afterSend?.let { quiet("pub-after-send") { it() } }
     }
 
     /** A request that came through the Cloudflare tunnel, as if the bridge had forwarded it (see [cloudflareOrigin]). */
     internal fun fromCloudflare(r: ApiServer.Req): ApiServer.Req {
         val h = r.headers.filterKeys { k -> !k.startsWith("x-avs-") && k != "x-vscreen-tailnet" }.toMutableMap()
         h["x-avs-public"] = secretProvider()
-        // Only an IP literal (never resolved as a name).
-        r.headers["cf-connecting-ip"]?.trim()?.takeIf { ip -> ip.length in 2..45 && ip.all { c -> c.isDigit() || c in 'a'..'f' || c in 'A'..'F' || c == '.' || c == ':' } }
+        // Only a syntactically valid IPv4/IPv6 literal (never resolved as a name).
+        r.headers["cf-connecting-ip"]?.trim()?.takeIf { PublicOAuth.isValidIpLiteral(it) }
             ?.let { h["x-avs-public-src"] = it }
         return ApiServer.Req(r.method, r.target, r.query, h, r.body)
     }
@@ -174,12 +201,12 @@ class PublicServer(
         val expectedSecret = secretProvider()
         val givenSecret = r.headers["x-avs-public"]
         if (expectedSecret.isEmpty() || givenSecret == null || !ApiServer.constTimeEq(givenSecret, expectedSecret)) {
-            return ApiServer.Resp.err(403, "NOT_ALLOWED", tr("缺少或无效的公网通道凭证", "Missing or invalid public bridge header"))
+            return ApiServer.Resp.err(403, "NOT_ALLOWED", tr(S.public_server_missing_or_invalid_public_bridge))
         }
 
         // 7.7: mark public BEFORE any downstream logic so X-VScreen-Tailnet can NEVER elevate this request.
         r.viaPublic = true
-        PublicAccess.noteActivity()
+        if (r.path != "/mcp") r.admit(HttpAdmission.Lane.NORMAL)?.let { return it }
         val base = baseOverride ?: PublicOAuth.publicBase(r, baseProvider())
 
         return when (r.path) {
@@ -213,7 +240,9 @@ class PublicServer(
                 else methodNotAllowed("GET")
 
             "/oauth/token" ->
-                if (r.method == "POST") PublicOAuth.handleToken(r, base)
+                if (r.method == "POST") PublicOAuth.handleToken(r, base).also { resp ->
+                    if (resp.status == 200) onAuthenticatedActivity()
+                }
                 else methodNotAllowed("POST")
 
             "/mcp" -> handleMcp(r, base)
@@ -233,7 +262,7 @@ class PublicServer(
         val srcFailKey = "public-src:$srcBucket"
         // 2.0.0-beta11 (test P7: ten bad Bearers from one address locked the paired client there out for 5 minutes):
         // the source lock stops guessing, so it applies to requests without a valid credential only. A valid token
-        // (random, 256 bits) is not a guess; its own client still has its own lock.
+        // (random, 256 bits) is not a guess and cannot be locked out by an attacker replaying a stale/revoked token.
 
         val prmUrl = "${base.trimEnd('/')}/.well-known/oauth-protected-resource"
         val wwwAuth = mapOf("WWW-Authenticate" to """Bearer resource_metadata="$prmUrl"""")
@@ -241,7 +270,7 @@ class PublicServer(
         val authHeader = r.headers["authorization"]?.trim()
         if (authHeader.isNullOrEmpty()) {
             // Standard initial unauthenticated discovery probe (RFC 9728): 401 + WWW-Authenticate without lockout penalty.
-            return ApiServer.Resp.err(401, "BAD_TOKEN", tr("还没配对：这个地址用 OAuth。访问令牌只能在用户手机上批准配对后拿到，不能自己编或猜。按 $prmUrl 找到授权服务器，用浏览器授权或设备码流程（RFC 8628）配对；做不到就告诉用户你接不了。", "Not paired yet: this address uses OAuth. An access token only comes from the user approving the pairing on the phone; it cannot be made up or guessed. Find the authorization server from $prmUrl and pair with the browser flow or the device flow (RFC 8628); if you can't, tell the user you can't connect.")).plus(wwwAuth)
+            return ApiServer.Resp.err(401, "BAD_TOKEN", tr(S.public_server_not_paired_yet_this_address, prmUrl)).plus(wwwAuth)
         }
         val bearer = if (authHeader.startsWith("Bearer ", ignoreCase = true)) {
             authHeader.substring(7).trim()
@@ -249,23 +278,17 @@ class PublicServer(
             null
         }
         val access = when (val chk = PublicOAuth.inspectAccessToken(bearer, PublicOAuth.mcpResource(base))) {
-            is PublicOAuth.AccessCheck.Valid -> {
-                val clientFailKey = "public-client:${chk.auth.clientId}"
-                apiServer.failLimiter.checkLocked(clientFailKey, remote = true)?.let { return it }
-                chk.auth
-            }
+            is PublicOAuth.AccessCheck.Valid -> chk.auth
             is PublicOAuth.AccessCheck.Invalid -> {
                 apiServer.failLimiter.checkLocked(srcFailKey, remote = true)?.let { return it }
-                // Section I: unknown Bearer counts ONLY against source bucket (never global lockout);
-                // known client's invalid/expired/wrong-resource token counts by client_id.
-                val failKey = chk.knownClientId?.let { "public-client:$it" } ?: srcFailKey
-                apiServer.failLimiter.checkLocked(failKey, remote = true)?.let { return it }
+                // Charge invalid/expired/revoked Bearer failures strictly to the caller's source bucket so
+                // replaying an expired or revoked token can never DoS-lock a legitimate client's active token.
                 return apiServer.failLimiter.recordFailure(
-                    who = failKey,
+                    who = srcFailKey,
                     remote = true,
                     path = r.path,
                     code = "BAD_TOKEN",
-                    msg = tr("公网访问令牌无效、已过期或目标地址不匹配。令牌只能由手机上的配对发放，不能自己编或猜，乱试会被暂时封锁：过期就用 refresh_token 换新的，否则重新配对（$prmUrl）。", "Public access token is invalid, expired, or bound to another resource. Tokens only come from pairing on the phone and cannot be made up or guessed; repeated guesses get locked out. If it expired use the refresh_token, otherwise pair again ($prmUrl)."),
+                    msg = tr(S.public_server_public_access_token_is_invalid, prmUrl),
                     status = 401,
                     // RFC 6750 §3.1: a token that was sent and refused says so, so a client knows to refresh or re-pair.
                     headers = mapOf("WWW-Authenticate" to """Bearer error="invalid_token", resource_metadata="$prmUrl""""),
@@ -273,17 +296,19 @@ class PublicServer(
             }
         }
 
+        onAuthenticatedActivity()
         r.publicClientId = access.clientId
+        r.publicGrantId = access.grantId
         r.publicScope = access.scope
         r.auth = ApiServer.Auth(access.token, signed = false, nonce = null)
         Tokens.used(access.token.id)
-        wakeService()
+        r.afterAdmission = wakeService
         apiServer.notePublicCaller(r)
         return apiServer.withLang(r) { Mcp.handle(apiServer, r) }
     }
 
     companion object {
         const val DEFAULT_PORT = 18785
-        private const val PORT_SPAN = 5
+        const val PORT_SPAN = 5
     }
 }

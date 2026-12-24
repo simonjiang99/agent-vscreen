@@ -1,5 +1,6 @@
 package com.kilon.agentvscreen.ui
 
+import com.kilon.agentvscreen.S
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
@@ -36,6 +37,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -70,8 +72,8 @@ import com.kilon.agentvscreen.host.Audit
 import com.kilon.agentvscreen.host.Risk
 import com.kilon.agentvscreen.host.StrongConfirm
 import com.kilon.agentvscreen.tr
+import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.RadioButton
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -134,6 +136,7 @@ class StrongConfirmActivity : ComponentActivity() {
     private var actionBar: LinearLayout? = null
     private var denyBtn: TextView? = null
     private var confirmBtn: StrongConfirmButtonView? = null
+    private val secureHostToken = Any()
 
     private fun currentDisplayId(): Int =
         runCatching { display?.displayId }.getOrNull()
@@ -201,7 +204,7 @@ class StrongConfirmActivity : ComponentActivity() {
             setStroke((1f * density).toInt(), if (dark) AColor.argb(45, 255, 255, 255) else AColor.argb(30, 0, 0, 0))
         }
         val deny = TextView(this).apply {
-            text = tr("拒绝", "Deny")
+            text = tr(S.ask_activity_deny)
             gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
@@ -228,6 +231,13 @@ class StrongConfirmActivity : ComponentActivity() {
             onTapCompleted = { activeId ->
                 StrongConfirm.approve(applicationContext, activeId, StrongConfirm.BY_TAP, null, selectedRangeState.value)
                 if (!isFinishing && !isDestroyed) finish()
+            },
+            onTouchRejected = { why ->
+                // #96: a dropped touch used to leave the button silent, as if it were broken. Say why.
+                statusMessageState.value = when (why) {
+                    StrongConfirmButtonView.Rejected.OBSCURED -> tr(S.strong_confirm_activity_touch_blocked_obscured)
+                    StrongConfirmButtonView.Rejected.NOT_TOUCHSCREEN -> tr(S.strong_confirm_activity_touch_blocked_not_touchscreen)
+                }
             },
         )
         bar.addView(deny, LinearLayout.LayoutParams(0, btnH, 1f).apply { marginEnd = gap })
@@ -285,22 +295,25 @@ class StrongConfirmActivity : ComponentActivity() {
         }
         val secure = secureState.value
         bar.visibility = View.VISIBLE
-        denyBtn?.text = tr("拒绝", "Deny")
+        denyBtn?.text = tr(S.ask_activity_deny)
         val tap = req.strength == Risk.Strength.TAP
         confirmBtn?.bind(req.id, secure && !tap, tap || secure || req.allowHold, tap)
     }
 
     override fun onStart() {
         super.onStart()
+        Surface.registerSecureHost(secureHostToken)
         Overlay.fullscreenShown(true)
     }
 
     override fun onStop() {
+        Surface.unregisterSecureHost(secureHostToken)
         Overlay.fullscreenShown(false)
         super.onStop()
     }
 
     override fun onDestroy() {
+        Surface.unregisterSecureHost(secureHostToken)
         if (liveActivityRef?.get() === this) liveActivityRef = null
         runCatching { bioCancel?.cancel() }
         super.onDestroy()
@@ -317,13 +330,15 @@ class StrongConfirmActivity : ComponentActivity() {
         val sig = CancellationSignal()
         bioCancel = sig
         statusMessageState.value = null
+        val reviewedScope = selectedScopeState.value
+        val reviewedRange = selectedRangeState.value
         try {
             val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
                 BiometricManager.Authenticators.DEVICE_CREDENTIAL
             val subtitle = if (req.pairingCode != null) {
-                tr("配对码 ${req.pairingCode} · ${req.publicClientName ?: req.tokenName}", "Pairing ${req.pairingCode} · ${req.publicClientName ?: req.tokenName}")
+                tr(S.strong_confirm_activity_pairing, req.pairingCode, req.publicClientName ?: req.tokenName)
             } else {
-                tr("令牌「${req.tokenName}」· ${req.commandName}", "Token \"${req.tokenName}\" · ${req.commandName}")
+                tr(S.strong_confirm_activity_token, req.tokenName, req.commandName)
             }
             val promptTitle = if (req.risks.size > 1) {
                 req.risks.joinToString(" + ") { it.title }
@@ -337,22 +352,23 @@ class StrongConfirmActivity : ComponentActivity() {
                 .build()
             prompt.authenticate(sig, mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    StrongConfirm.approve(applicationContext, req.id, StrongConfirm.BY_BIOMETRIC, selectedScopeState.value, selectedRangeState.value)
+                    if (bioCancel !== sig || sig.isCanceled || resolveActiveRequest()?.id != req.id) return
+                    StrongConfirm.approve(applicationContext, req.id, StrongConfirm.BY_BIOMETRIC, reviewedScope, reviewedRange)
                     if (!isFinishing && !isDestroyed) finish()
                 }
 
                 override fun onAuthenticationFailed() {
-                    statusMessageState.value = tr("验证未通过，请重试", "Verification did not match; try again")
+                    statusMessageState.value = tr(S.strong_confirm_activity_verification_did_not_match_try)
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                     statusMessageState.value = errString.toString().ifBlank {
-                        tr("已取消验证（代码 $errorCode）", "Verification cancelled (code $errorCode)")
+                        tr(S.strong_confirm_activity_verification_cancelled_code, errorCode)
                     }
                 }
             })
         } catch (t: Throwable) {
-            statusMessageState.value = tr("无法启动系统验证：${t.message}", "Cannot start system verification: ${t.message}")
+            statusMessageState.value = tr(S.strong_confirm_activity_cannot_start_system_verification, t.message)
         }
     }
 
@@ -362,13 +378,15 @@ class StrongConfirmActivity : ComponentActivity() {
         val req = remember(reqId) { StrongConfirm.byId(reqId) ?: StrongConfirm.latestPending() }
         val secure = secureState.value
         var showHelp by remember { mutableStateOf(false) }
+        var showReturnHelp by remember { mutableStateOf(false) }
         val statusMsg = statusMessageState.value
         val chosenScope = selectedScopeState.value
 
+        val cs = MiuixTheme.colorScheme
         Box(
             Modifier
                 .fillMaxSize()
-                .backdrop()
+                .background(cs.surface)
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 16.dp),
@@ -376,22 +394,25 @@ class StrongConfirmActivity : ComponentActivity() {
             // An expired request seen here leaves 等你处理 and its notification at once, not at the next event.
             androidx.compose.runtime.LaunchedEffect(req?.id) { if (req != null && req.answer == null && !req.live) StrongConfirm.expireDue() }
             if (req == null || !req.live) {
-                Column(
+                Card(
                     Modifier
                         .align(Alignment.Center)
-                        .fillMaxWidth()
-                        .glass(RoundedCornerShape(26.dp))
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                        .fillMaxWidth(),
+                    insideMargin = PaddingValues(24.dp),
                 ) {
-                    Text(
-                        tr("这个确认请求已处理或已过期", "This confirmation request is already handled or expired"),
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    SoftButton(onClick = { finish() }, modifier = Modifier.fillMaxWidth()) {
-                        Text(tr("关闭", "Close"))
+                    Column(
+                        Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Text(
+                            tr(S.strong_confirm_activity_this_confirmation_request_is_already),
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        SoftButton(onClick = { finish() }, modifier = Modifier.fillMaxWidth()) {
+                            Text(tr(S.ask_activity_close))
+                        }
                     }
                 }
             } else {
@@ -410,8 +431,8 @@ class StrongConfirmActivity : ComponentActivity() {
                         val headerTitle = when {
                             req.risk == Risk.HIGH_RISK -> req.commandName
                             Risk.LEVEL_UP in req.risks && req.targetLevel?.startsWith("row:") == true -> (com.kilon.agentvscreen.api.Policy.row(req.targetLevel.removePrefix("row:"))?.title ?: req.targetLevel).let {
-                                tr("${req.tokenName} 请求允许「$it」", "${req.tokenName} asks to allow \"$it\"") }
-                            Risk.LEVEL_UP in req.risks -> tr("${req.tokenName} 请求提升至「${levelLabel(req.targetLevel ?: Tokens.FREE)}」", "${req.tokenName} asks for \"${levelLabel(req.targetLevel ?: Tokens.FREE)}\"")
+                                tr(S.strong_confirm_activity_asks_to_allow, req.tokenName, it) }
+                            Risk.LEVEL_UP in req.risks -> tr(S.strong_confirm_activity_asks_for, req.tokenName, levelLabel(req.targetLevel ?: Tokens.FREE))
                             req.risks.size > 1 -> req.risks.joinToString(" + ") { it.title }
                             else -> req.risk.title
                         }
@@ -424,7 +445,7 @@ class StrongConfirmActivity : ComponentActivity() {
                         IconButton(onClick = { showHelp = true }) {
                             Icon(
                                 Icons.AutoMirrored.Filled.HelpOutline,
-                                contentDescription = tr("说明", "Help"),
+                                contentDescription = tr(S.strong_confirm_activity_help),
                                 tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             )
                         }
@@ -441,8 +462,8 @@ class StrongConfirmActivity : ComponentActivity() {
                                 .padding(horizontal = 14.dp, vertical = 10.dp),
                         ) {
                             Text(
-                                if (req.allowHold) tr("建议设置锁屏密码，确认会更安全", "Set a screen lock PIN or biometric for stronger confirmations")
-                                else tr("公网相关确认必须先设置手机锁屏密码，不支持长按确认。", "Public access confirmations require a phone screen lock (PIN/biometric) and do not allow hold-to-confirm."),
+                                if (req.allowHold) tr(S.strong_confirm_activity_set_a_screen_lock_pin)
+                                else tr(S.strong_confirm_activity_public_access_confirmations_require_a),
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = MiuixTheme.colorScheme.onSurface,
@@ -450,16 +471,14 @@ class StrongConfirmActivity : ComponentActivity() {
                         }
                     }
 
-                    // 6.5 / 7.2 / 7.7: glass card (public pairing shows pairing code, client_name, redirect host, look/operate).
+                    // 6.5 / 7.2 / 7.7: native Miuix confirmation card (public pairing shows pairing code, client_name, redirect host, look/operate).
+                    val cardShape = RoundedCornerShape(20.dp)
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .glass(RoundedCornerShape(24.dp))
-                            .border(
-                                1.2.dp,
-                                Brush.linearGradient(listOf(Color(0xFF8B7CFF), Palette.asking)),
-                                RoundedCornerShape(24.dp),
-                            )
+                            .clip(cardShape)
+                            .background(cs.surfaceContainer)
+                            .border(1.2.dp, cs.primary.copy(alpha = 0.45f), cardShape)
                             .padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
@@ -468,15 +487,15 @@ class StrongConfirmActivity : ComponentActivity() {
                                 Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(16.dp))
-                                    .background(Color(0x1F7B6CFF))
+                                    .background(cs.primaryContainer)
                                     .padding(horizontal = 16.dp, vertical = 14.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Text(
-                                    tr("核对配对码", "Verify pairing code"),
+                                    tr(S.strong_confirm_activity_verify_pairing_code),
                                     fontSize = 12.sp,
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    color = cs.onSurfaceVariantSummary,
                                 )
                                 Text(
                                     req.pairingCode,
@@ -484,79 +503,113 @@ class StrongConfirmActivity : ComponentActivity() {
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = FontFamily.Monospace,
                                     letterSpacing = 2.sp,
+                                    color = cs.onSurface,
                                 )
                             }
+                            // Where the authorization goes back to is the reliable fact (the code is only ever sent to this
+                            // registered https host); the client's name is whatever it wrote about itself.
+                            val verified = !req.clientVerifiedDomain.isNullOrBlank()
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(cs.secondaryContainer)
+                                    .border(1.dp, cs.primary.copy(alpha = 0.25f), RoundedCornerShape(16.dp))
+                                    .padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        tr(S.strong_confirm_activity_returns_to),
+                                        fontSize = 12.sp,
+                                        color = cs.onSurfaceVariantSummary,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(onClick = { showReturnHelp = true }) {
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.HelpOutline,
+                                            contentDescription = tr(S.strong_confirm_activity_help),
+                                            tint = cs.onSurfaceVariantSummary,
+                                        )
+                                    }
+                                }
+                                Text(
+                                    req.redirectHost ?: "-",
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = cs.primary,
+                                )
+                                if (verified) {
+                                    Text(
+                                        tr(S.strong_confirm_activity_metadata_verified, req.clientVerifiedDomain),
+                                        fontSize = 12.sp,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    )
+                                }
+                            }
                             InfoLine(
-                                label = tr("客户端", "Client"),
+                                label = if (verified) tr(S.strong_confirm_activity_client) else tr(S.strong_confirm_activity_name_self_reported),
                                 value = req.publicClientName ?: req.tokenName,
                             )
                             InfoLine(
-                                label = tr("回调域名", "Redirect host"),
-                                value = req.redirectHost ?: "-",
+                                label = tr(S.strong_confirm_activity_source_address),
+                                value = req.sourceAddress?.takeIf { it.isNotBlank() } ?: tr(S.settings_unknown),
                             )
-                            val opts = req.selectableScopes.filter { it in Tokens.PUBLIC_LEVELS }.ifEmpty { listOf(Tokens.LOOK) }
+                            val opts = req.selectableScopes.filter { it in Tokens.PUBLIC_LEVELS }
+                                .ifEmpty { listOf(Tokens.LOOK) }
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
-                                    tr("权限档位（公网接入不开放系统操作）", "Permission level (system actions are never available over public MCP)"),
+                                    tr(S.strong_confirm_activity_permission_level_system_actions_are),
                                     fontSize = 12.sp,
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                 )
                                 opts.forEach { sc ->
-                                    val active = chosenScope == sc
-                                    Row(
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable { selectedScopeState.value = sc }
-                                            .padding(vertical = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        RadioButton(selected = active, onClick = { selectedScopeState.value = sc })
-                                        Column {
-                                            Text(levelLabel(sc), fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                                            Text(
-                                                levelHint(sc),
-                                                fontSize = 12.sp,
-                                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                            )
-                                        }
-                                    }
+                                    SelectRow(
+                                        title = levelLabel(sc), selected = chosenScope == sc,
+                                        icon = levelIcon(sc), summary = levelHint(sc),
+                                        onClick = { selectedScopeState.value = sc },
+                                    )
                                 }
                             }
                         } else if (req.risk == Risk.PUBLIC_ENABLE) {
                             InfoLine(
-                                label = tr("操作", "Action"),
+                                label = tr(S.strong_confirm_activity_action),
                                 value = req.commandName,
                             )
                             if (req.detail.isNotBlank()) {
                                 InfoLine(
-                                    label = tr("说明", "Details"),
+                                    label = tr(S.strong_confirm_activity_details),
                                     value = req.detail,
                                 )
                             }
                         } else {
                             if (req.risks.size > 1) {
                                 InfoLine(
-                                    label = tr("本次一并确认", "Confirming together"),
+                                    label = tr(S.strong_confirm_activity_also_confirming),
                                     value = req.risks.joinToString(" + ") { it.title },
                                 )
                             }
                             InfoLine(
-                                label = tr("agent", "Agent"),
-                                value = req.tokenName + (Tokens.byId(req.tokenId)?.let { tr("（${levelLabel(it.level)}）", " (${levelLabel(it.level)})") } ?: ""),
+                                label = tr(S.strong_confirm_activity_agent),
+                                value = req.tokenName + (Tokens.byId(req.tokenId)?.let { tr(S.public_guide_text, levelLabel(it.level)) } ?: ""),
                             )
                             InfoLine(
-                                label = tr("客户端", "Client"),
+                                label = tr(S.strong_confirm_activity_client),
                                 value = StrongConfirm.clientLabel(req.client),
                             )
                             InfoLine(
-                                label = tr("操作", "Action"),
+                                label = tr(S.strong_confirm_activity_action),
                                 value = req.commandName,
                             )
+                            req.screenLabel?.takeIf { it.isNotBlank() }?.let { lbl ->
+                                InfoLine(
+                                    label = tr(S.strong_confirm_activity_text_on_screen),
+                                    value = com.kilon.agentvscreen.cmd.ScreenText.quote(lbl, maxLen = 40),
+                                )
+                            }
                             if (req.detail.isNotBlank()) {
                                 InfoLine(
-                                    label = tr("说明", "Details"),
+                                    label = tr(S.strong_confirm_activity_details),
                                     value = req.detail,
                                 )
                             }
@@ -564,7 +617,7 @@ class StrongConfirmActivity : ComponentActivity() {
                         if (req.ranges.size > 1) {
                             val picked = selectedRangeState.value
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(tr("许可范围", "Allow for"), fontSize = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                                Text(tr(S.strong_confirm_activity_allow_for), fontSize = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     req.ranges.forEach { r ->
                                         val on = picked == r
@@ -592,7 +645,7 @@ class StrongConfirmActivity : ComponentActivity() {
                         }
                         if (!secure && !req.allowHold) {
                             Text(
-                                tr("此操作必须先设置手机锁屏密码，不支持长按确认。", "This action requires a screen lock PIN/biometric and does not allow hold-to-confirm."),
+                                tr(S.strong_confirm_activity_this_action_requires_a_screen),
                                 fontSize = 13.sp,
                                 color = MiuixTheme.colorScheme.error,
                             )
@@ -605,25 +658,32 @@ class StrongConfirmActivity : ComponentActivity() {
         if (showHelp) {
             GlassDialog(
                 onDismissRequest = { showHelp = false },
-                title = { DialogTitle(tr("为什么需要强确认", "Why strong confirmation is required")) },
+                title = { DialogTitle(tr(S.strong_confirm_activity_why_strong_confirmation_is_required)) },
                 text = {
                     Text(
-                        tr(
-                            "确认只能在主屏上由真实触摸完成，副屏上的 agent 无法点击或看到此页面：\n" +
-                                "• 支付、接入新 agent、放宽权限、开启公网接入、临时免确认支付：需指纹或锁屏密码（未设锁屏时长按 3 秒）；\n" +
-                                "• 其他操作（不可撤销操作、敏感操作、“每次确认”的应用等）：单击“允许”，可选择本轮任务内或今天内同类操作不再确认；\n" +
-                                "• 已授予的许可可在 接入 › agent 详情 中随时撤销。",
-                            "Only your finger on the phone's main screen can confirm; an agent on its own screen can neither tap nor see this page:\n" +
-                                "• Paying, a new agent, a higher level, public access, payments for a while: fingerprint or screen-lock PIN (a 3-second hold without a screen lock);\n" +
-                                "• Everything else (delete, uninstall, force-stop, an app you set to ask…): one tap on Allow, and you can let the same kind of step through for this run or today;\n" +
-                                "• You can take any allow back under Connect › the agent.",
-                        ),
+                        tr(S.strong_confirm_activity_confirmation_can_only_be_given),
                         fontSize = 14.sp,
                         lineHeight = 21.sp,
                     )
                 },
                 confirmButton = {
-                    LinkButton(onClick = { showHelp = false }) { Text(tr("知道了", "Got it")) }
+                    LinkButton(onClick = { showHelp = false }) { Text(tr(S.app_ok)) }
+                },
+            )
+        }
+        if (showReturnHelp) {
+            GlassDialog(
+                onDismissRequest = { showReturnHelp = false },
+                title = { DialogTitle(tr(S.strong_confirm_activity_returns_to)) },
+                text = {
+                    Text(
+                        tr(S.strong_confirm_activity_returns_to_help),
+                        fontSize = 14.sp,
+                        lineHeight = 21.sp,
+                    )
+                },
+                confirmButton = {
+                    LinkButton(onClick = { showReturnHelp = false }) { Text(tr(S.app_ok)) }
                 },
             )
         }
@@ -637,14 +697,6 @@ class StrongConfirmActivity : ComponentActivity() {
         }
     }
 
-    private fun levelLabel(l: String): String = com.kilon.agentvscreen.ui.levelLabel(l)
-    private fun levelHint(l: String): String = com.kilon.agentvscreen.ui.levelHint(l)
-
-    private fun scopeLabel(s: String): String = when (s) {
-        "look" -> tr("只看", "look only")
-        "operate" -> tr("可操作", "operate")
-        else -> tr("全部", "system")
-    }
 }
 
 /**
@@ -665,8 +717,15 @@ internal class StrongConfirmButtonView(
     private val onHoldCompleted: (String) -> Unit,
     /** 2.0.0-beta8 (feedback 3): a light confirmation is one real tap on "Allow" (L6 real touch, never a11y). */
     private val onTapCompleted: (String) -> Unit = {},
+    /** #96: a touch the security layers dropped (L5 obscured window, L6 not a touchscreen finger). */
+    private val onTouchRejected: (Rejected) -> Unit = {},
 ) : View(context) {
+    enum class Rejected { OBSCURED, NOT_TOUCHSCREEN }
+
     private var tapMode = false
+    private var rejected: Rejected? = null
+    private var rejectedUntil = 0L
+    private val clearRejected = Runnable { rejected = null; contentDescription = labelText(); invalidate() }
 
     private val handler = Handler(Looper.getMainLooper())
     private var holding = false
@@ -761,14 +820,16 @@ internal class StrongConfirmButtonView(
     }
 
     private fun labelText(): String = when {
-        !enabledAction -> tr("需设锁屏密码", "Screen lock required")
-        tapMode -> tr("允许", "Allow")
-        biometricMode -> tr("确认", "Confirm")
+        !enabledAction -> tr(S.strong_confirm_activity_screen_lock_required)
+        rejected == Rejected.OBSCURED && SystemClock.uptimeMillis() < rejectedUntil -> tr(S.strong_confirm_activity_button_obscured)
+        rejected == Rejected.NOT_TOUCHSCREEN && SystemClock.uptimeMillis() < rejectedUntil -> tr(S.strong_confirm_activity_use_your_finger)
+        tapMode -> tr(S.ask_activity_allow)
+        biometricMode -> tr(S.strong_confirm_activity_confirm)
         holding -> {
             val leftSec = (((1f - holdProgress) * StrongConfirm.HOLD_CONFIRM_MS) / 1000f).coerceAtLeast(0.1f)
-            tr("继续按住 %.1fs".format(leftSec), "Keep holding %.1fs".format(leftSec))
+            tr(S.strong_confirm_activity_keep_holding, "%.1f".format(leftSec))
         }
-        else -> tr("按住确认（3秒）", "Hold 3s to confirm")
+        else -> tr(S.strong_confirm_activity_hold_3s_to_confirm)
     }
 
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
@@ -800,12 +861,38 @@ internal class StrongConfirmButtonView(
         return false
     }
 
+    /**
+     * L5 stays as it is: an obscured touch is still dropped. What changes (#96) is that the first event of a dropped
+     * touch is reported on the page and in the logs instead of leaving the button silent.
+     */
+    override fun onFilterTouchEventForSecurity(ev: MotionEvent): Boolean {
+        val ok = super.onFilterTouchEventForSecurity(ev)
+        if (!ok && ev.actionMasked == MotionEvent.ACTION_DOWN && enabledAction && !completed) {
+            Audit.security("strong_confirm_obscured", "id=$requestId flags=0x${Integer.toHexString(ev.flags)}")
+            reject(Rejected.OBSCURED)
+        }
+        return ok
+    }
+
+    private fun reject(why: Rejected) {
+        com.kilon.agentvscreen.host.AppLogger.warning("StrongConfirm", "touch on the confirm button dropped: $why (id=$requestId)")
+        rejected = why
+        rejectedUntil = SystemClock.uptimeMillis() + REJECTED_HINT_MS
+        contentDescription = labelText()
+        handler.removeCallbacks(clearRejected)
+        handler.postDelayed(clearRejected, REJECTED_HINT_MS)
+        invalidate()
+        onTouchRejected(why)
+    }
+
+    private companion object { const val REJECTED_HINT_MS = 3_000L }
+
     override fun onTouchEvent(ev: MotionEvent): Boolean {
         if (!enabledAction || completed) return false
         if (tapMode) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    if (!StrongConfirm.isRealTouch(ev)) { logL6Ignored(ev); return false }
+                    if (!StrongConfirm.isRealTouch(ev)) { logL6Ignored(ev); reject(Rejected.NOT_TOUCHSCREEN); return false }
                     downInBiometric = true
                     invalidate()
                     return true
@@ -856,6 +943,7 @@ internal class StrongConfirmButtonView(
                 if (!StrongConfirm.isRealTouch(ev)) {
                     logL6Ignored(ev)
                     cancelHold()
+                    reject(Rejected.NOT_TOUCHSCREEN)
                     return false
                 }
                 holding = true
@@ -907,6 +995,7 @@ internal class StrongConfirmButtonView(
 
     override fun onDetachedFromWindow() {
         cancelHold()
+        handler.removeCallbacks(clearRejected)
         StrongConfirmActivity.liveButtonState = null
         super.onDetachedFromWindow()
     }

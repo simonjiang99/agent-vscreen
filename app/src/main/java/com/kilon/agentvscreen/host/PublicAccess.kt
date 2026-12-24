@@ -1,5 +1,7 @@
 package com.kilon.agentvscreen.host
 
+import com.kilon.agentvscreen.core.Clock
+import com.kilon.agentvscreen.S
 import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -37,9 +39,14 @@ object PublicAccess {
     private const val KEY_VERSION_CODE = "enabled_version_code"
     private const val KEY_LAST_ACTIVITY = "last_activity_at"
     private const val KEY_RISK_CONSENT_VERSION = "risk_consent_version"
+    private const val KEY_STRICT_PAIRING_WINDOW = "strict_pairing_window"
+    private const val KEY_GATE_SECRET = "gate_public_secret"
+    private const val GATE_PUBLIC_INTERNAL_BASE = 18795
+    private const val GATE_CF_INTERNAL_BASE = 18800
 
-    /** Bump only when the 4-point risk disclosure text changes and requires re-acceptance (beta8 B1). */
-    const val RISK_CONSENT_VERSION = 1
+    /** Bump only when the risk disclosure text changes and requires re-acceptance. */
+    const val RISK_CONSENT_VERSION = 2
+    const val PAIRING_WINDOW_MS = 3L * 60_000L
 
     const val ADMIN_DNS_URL = "https://login.tailscale.com/admin/dns"
     const val ADMIN_ACL_URL = "https://login.tailscale.com/admin/acls/file"
@@ -135,10 +142,24 @@ object PublicAccess {
     val riskConsentAccepted: Boolean get() = _riskConsentAccepted.value
     @Volatile private var savedConsentVersion: Int = 0
 
+    private val _strictPairingWindow = MutableStateFlow(false)
+    val strictPairingWindowFlow: StateFlow<Boolean> = _strictPairingWindow.asStateFlow()
+    val strictPairingWindow: Boolean get() = _strictPairingWindow.value
+
+    /** Serialize publication of the visible wall date and the effective elapsed authorization deadline. */
+    private val pairingWindowLock = Any()
+    private val _pairingWindowUntil = MutableStateFlow(0L)
+    val pairingWindowUntilFlow: StateFlow<Long> = _pairingWindowUntil.asStateFlow()
+    val pairingWindowUntil: Long get() = _pairingWindowUntil.value
+
     @Volatile var secret: String = newSecret(); private set
     @Volatile var server: PublicServer? = null; private set
     @Volatile var lastActivityAt: Long = 0L; private set
-    @Volatile internal var clock: () -> Long = { System.currentTimeMillis() }
+    private val wallClock: () -> Long = Clock::wallMs
+    @Volatile internal var clock: () -> Long = wallClock
+    private fun monoAt(wall: Long = clock()): Long = if (clock === wallClock) Clock.monoMs() else wall
+    @Volatile private var windowEndsMonoAt: Long? = null
+    @Volatile private var lastActivityMonoAt: Long? = null
     @Volatile internal var currentVersionCode: () -> Int = { BuildConfig.VERSION_CODE }
     @Volatile internal var postNotifications: Boolean = true
     @Volatile internal var startServerOnEnable: Boolean = true
@@ -150,6 +171,11 @@ object PublicAccess {
         val p = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs = p
         _channel.value = Channel.of(p.getString(KEY_CHANNEL, null))
+        p.getString(KEY_GATE_SECRET, null)?.takeIf { it.isNotBlank() }?.let { secret = it }
+        synchronized(pairingWindowLock) {
+            clearPairingWindow()
+            _strictPairingWindow.value = p.getBoolean(KEY_STRICT_PAIRING_WINDOW, false)
+        }
         Cloudflared.init(ctx)
         Ngrok.init(ctx)
         PublicOAuth.init(ctx)
@@ -157,6 +183,7 @@ object PublicAccess {
         val savedVersion = p.getInt(KEY_VERSION_CODE, -1)
         val nowVersion = currentVersionCode()
         lastActivityAt = p.getLong(KEY_LAST_ACTIVITY, 0L)
+        lastActivityMonoAt = null // recover elapsed age from the persisted wall stamp on first check
         savedConsentVersion = p.getInt(KEY_RISK_CONSENT_VERSION, 0)
         _riskConsentAccepted.value = savedConsentVersion == RISK_CONSENT_VERSION
         if (savedEnabled && savedVersion != nowVersion) {
@@ -168,6 +195,51 @@ object PublicAccess {
         } else {
             _enabled.value = savedEnabled
         }
+    }
+
+    /** Optional strict mode: reject public registration & pairing unless the user explicitly opened a short pairing window. */
+    fun setStrictPairingWindow(ctx: Context? = null, strict: Boolean) {
+        synchronized(pairingWindowLock) {
+            if (!strict) clearPairingWindow()
+            _strictPairingWindow.value = strict
+        }
+        val p = prefs ?: ctx?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.also { prefs = it }
+        p?.edit()?.putBoolean(KEY_STRICT_PAIRING_WINDOW, strict)?.apply()
+        Audit.security("public_strict_pairing_window", "enabled=$strict")
+    }
+
+    /** Open the strict pairing window for [durationMs] (default 3 minutes). */
+    fun openPairingWindow(durationMs: Long = PAIRING_WINDOW_MS): Long {
+        val duration = durationMs.coerceAtLeast(30_000L)
+        val until = synchronized(pairingWindowLock) {
+            val wall = clock()
+            val endWall = wall + duration
+            _pairingWindowUntil.value = endWall
+            windowEndsMonoAt = monoAt(wall) + duration
+            endWall
+        }
+        Audit.security("public_pairing_window_opened", "ms=$duration")
+        return until
+    }
+
+    private fun clearPairingWindow(): Boolean = synchronized(pairingWindowLock) {
+        val hadWindow = _pairingWindowUntil.value != 0L
+        // Disarm authorization before publishing the closed state.
+        windowEndsMonoAt = null
+        _pairingWindowUntil.value = 0L
+        hadWindow
+    }
+
+    fun closePairingWindow() {
+        if (clearPairingWindow()) Audit.security("public_pairing_window_closed", "")
+    }
+
+    internal fun pairingRemainingMs(now: Long = monoAt()): Long = synchronized(pairingWindowLock) {
+        windowEndsMonoAt?.let { (it - now).coerceAtLeast(0L) } ?: 0L
+    }
+
+    fun isPairingAllowed(nowMs: Long = clock()): Boolean = synchronized(pairingWindowLock) {
+        !strictPairingWindow || windowEndsMonoAt?.let { monoAt(nowMs) < it } == true
     }
 
     /** Record acceptance of the current risk disclosure version so the user is not prompted again unless the text changes. */
@@ -185,6 +257,93 @@ object PublicAccess {
     @Synchronized fun rotateSecret(): String {
         secret = newSecret()
         return secret
+    }
+
+    /** Ensure a persisted bridge secret for Gate-hosted Funnel/ngrok so cold On-Demand wakes match immediately. */
+    @Synchronized fun ensureGateSecret(ctx: Context): String {
+        val p = prefs ?: ctx.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).also { prefs = it }
+        val existing = p.getString(KEY_GATE_SECRET, null)?.takeIf { it.isNotBlank() }
+        if (existing != null) {
+            secret = existing
+            return existing
+        }
+        val fresh = newSecret()
+        secret = fresh
+        p.edit().putString(KEY_GATE_SECRET, fresh).apply()
+        return fresh
+    }
+
+    private fun clearGateSecret() {
+        prefs?.edit()?.remove(KEY_GATE_SECRET)?.apply()
+    }
+
+    /** True when Public MCP should stay wakeable across On-Demand sleep via privileged Gate. */
+    fun shouldUseGatePublic(ctx: Context): Boolean =
+        ServiceControl.now(ctx) == ServiceControl.State.HIDDEN &&
+            enabled &&
+            CloseBehavior.onDemandKeepPublicMcp(ctx) &&
+            Privileged.isReady()
+
+    /** Single-threaded off-main executor for Gate public forwarder/tunnel IPC (never blocks main looper). */
+    private val gateIo = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "vscreen-public-io").apply { isDaemon = true }
+    }
+    @Volatile private var gatePublicActive = false
+
+    private fun hasPersistedGateSecret(): Boolean =
+        prefs?.getString(KEY_GATE_SECRET, null)?.isNotBlank() == true
+
+    private fun stopGatePublicOffMain() {
+        val needIpc = gatePublicActive || hasPersistedGateSecret() || com.kilon.agentvscreen.core.VScreenRemoteDisplay.isConnected()
+        gatePublicActive = false
+        if (!needIpc) return
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            gateIo.execute { runCatching { com.kilon.agentvscreen.core.VScreenRemoteDisplay.gateStopPublic() } }
+        } else {
+            runCatching { com.kilon.agentvscreen.core.VScreenRemoteDisplay.gateStopPublic() }
+        }
+    }
+
+    /** Start/ensure internal [PublicServer] + Gate public wake-forwarder on [PublicServer.DEFAULT_PORT] (18785). */
+    @Synchronized fun gatePublicListenPort(ctx: Context): Int? {
+        if (!shouldUseGatePublic(ctx)) return null
+        val srv = ensureGateInternalServer(ctx.applicationContext)
+        val intPort = srv.boundPort.takeIf { it > 0 } ?: return null
+        val bound = com.kilon.agentvscreen.core.VScreenRemoteDisplay
+            .gateConfigurePublic(PublicServer.DEFAULT_PORT, intPort)
+            .getOrNull()?.takeIf { it > 0 } ?: return null
+        gatePublicActive = true
+        return bound
+    }
+
+    @Synchronized private fun ensureGateInternalServer(app: Context): PublicServer {
+        val existing = server
+        if (existing != null && existing.running && existing.boundPort in GATE_PUBLIC_INTERNAL_BASE until GATE_PUBLIC_INTERNAL_BASE + PublicServer.PORT_SPAN) {
+            return existing
+        }
+        stopServer()
+        val api = HostService.ensureServer(app)
+        val srv = PublicServer(app, api, gateInternal = true)
+        srv.start(GATE_PUBLIC_INTERNAL_BASE)
+        server = srv
+        return srv
+    }
+
+    @Synchronized private fun ensureGateCfOrigin(app: Context): Int? {
+        val existing = cfOrigin
+        if (existing != null && existing.running && existing.boundPort in GATE_CF_INTERNAL_BASE until GATE_CF_INTERNAL_BASE + PublicServer.PORT_SPAN) {
+            return existing.boundPort
+        }
+        stopCfOrigin()
+        val api = HostService.ensureServer(app)
+        val srv = PublicServer(app, api, cloudflareOrigin = true, gateInternal = true)
+        val p = srv.start(GATE_CF_INTERNAL_BASE)
+        if (p <= 0) {
+            AppLogger.warning(TAG, "Cloudflare Gate internal origin port failed to bind")
+            return null
+        }
+        cfOrigin = srv
+        return p
     }
 
     private fun newSecret(): String = ByteArray(32).also { rng.nextBytes(it) }.joinToString("") { "%02x".format(it) }
@@ -220,47 +379,41 @@ object PublicAccess {
             isHeadscale -> CheckItem(
                 id = CheckId.TAILSCALE_OFFICIAL,
                 state = CheckState.FAIL,
-                title = tr("内置 Tailscale 已登录官方服务器", "Built-in Tailscale connected to official server"),
-                detail = tr(
-                    "当前使用自建控制服务器（Headscale），不支持 Funnel；请切回官方 Tailscale。",
-                    "Self-hosted control server (Headscale) does not support Funnel; switch back to official Tailscale.",
-                ),
+                title = tr(S.public_access_built_in_tailscale_connected_to),
+                detail = tr(S.public_access_self_hosted_control_server_headscale),
                 action = CheckAction.OPEN_REMOTE,
-                actionLabel = tr("去切换", "Open settings"),
+                actionLabel = tr(S.public_access_open_settings),
             )
             tailnetMode != Tailnet.Mode.BUILTIN -> CheckItem(
                 id = CheckId.TAILSCALE_OFFICIAL,
                 state = CheckState.FAIL,
-                title = tr("内置 Tailscale 已登录官方服务器", "Built-in Tailscale connected to official server"),
-                detail = tr(
-                    "请先在“其它设备（Tailscale）”里选择“内置 Tailscale”并登录。",
-                    "Select Built-in Tailscale under Other devices (Tailscale) and sign in first.",
-                ),
+                title = tr(S.public_access_built_in_tailscale_connected_to),
+                detail = tr(S.public_access_select_built_in_tailscale_under),
                 action = CheckAction.OPEN_REMOTE,
-                actionLabel = tr("去连接", "Connect"),
+                actionLabel = tr(S.public_access_connect),
             )
             tsStatus.loggedIn -> CheckItem(
                 id = CheckId.TAILSCALE_OFFICIAL,
                 state = CheckState.OK,
-                title = tr("内置 Tailscale 已登录官方服务器", "Built-in Tailscale connected to official server"),
+                title = tr(S.public_access_built_in_tailscale_connected_to),
                 detail = tsStatus.dnsName?.takeIf { it.isNotBlank() } ?: tsStatus.ip.orEmpty(),
             )
             tsStatus.running && tsStatus.authUrl == null && tsStatus.error == null && tsStatus.loginError == null &&
                 tsStatus.state in setOf("Starting", "NoState", "starting") -> CheckItem(
                 id = CheckId.TAILSCALE_OFFICIAL,
                 state = CheckState.CHECKING,
-                title = tr("内置 Tailscale 已登录官方服务器", "Built-in Tailscale connected to official server"),
-                detail = tr("正在连接 Tailscale…", "Connecting to Tailscale…"),
+                title = tr(S.public_access_built_in_tailscale_connected_to),
+                detail = tr(S.connect_connecting_to_tailscale),
                 action = CheckAction.OPEN_REMOTE,
-                actionLabel = tr("查看状态", "View status"),
+                actionLabel = tr(S.public_access_view_status),
             )
             else -> CheckItem(
                 id = CheckId.TAILSCALE_OFFICIAL,
                 state = CheckState.FAIL,
-                title = tr("内置 Tailscale 已登录官方服务器", "Built-in Tailscale connected to official server"),
-                detail = tr("请先登录官方内置 Tailscale 账号。", "Sign in to your official built-in Tailscale account first."),
+                title = tr(S.public_access_built_in_tailscale_connected_to),
+                detail = tr(S.public_access_sign_in_to_your_official),
                 action = CheckAction.OPEN_REMOTE,
-                actionLabel = tr("去登录", "Sign in"),
+                actionLabel = tr(S.public_access_sign_in),
             )
         }
 
@@ -272,43 +425,43 @@ object PublicAccess {
         if (!tailscaleOk) {
             val depState = if (tailscaleItem.state == CheckState.CHECKING) CheckState.CHECKING else CheckState.FAIL
             val depDetail = if (isHeadscale) {
-                tr("Headscale 不支持 Funnel", "Headscale does not support Funnel")
+                tr(S.public_access_headscale_does_not_support_funnel)
             } else {
-                tr("连上官方内置 Tailscale 后自动检查", "Checked automatically once built-in Tailscale is connected")
+                tr(S.public_access_checked_automatically_once_built_in)
             }
-            httpsItem = CheckItem(CheckId.HTTPS_CERT, depState, tr("HTTPS 证书已开启", "HTTPS certificates enabled"), depDetail)
-            funnelItem = CheckItem(CheckId.FUNNEL_ACL, depState, tr("Funnel 权限已开启", "Funnel ACL enabled"), depDetail)
-            port443Item = CheckItem(CheckId.FUNNEL_PORT_443, depState, tr("443 端口可用于 Funnel", "Port 443 allowed for Funnel"), depDetail)
+            httpsItem = CheckItem(CheckId.HTTPS_CERT, depState, tr(S.public_access_https_certificates_enabled), depDetail)
+            funnelItem = CheckItem(CheckId.FUNNEL_ACL, depState, tr(S.public_access_funnel_acl_enabled), depDetail)
+            port443Item = CheckItem(CheckId.FUNNEL_PORT_443, depState, tr(S.public_access_port_443_allowed_for_funnel), depDetail)
         } else if (funnelCheck == null || !funnelCheck.loggedIn) {
             val st = if (funnelChecking || funnelCheck == null) CheckState.CHECKING else CheckState.FAIL
             val detail = funnelCheck?.error?.takeIf { it.isNotBlank() }
-                ?: tr("正在向 Tailscale 查询 HTTPS 与 Funnel 权限…", "Querying Tailscale for HTTPS and Funnel readiness…")
+                ?: tr(S.public_access_querying_tailscale_for_https_and)
             httpsItem = CheckItem(
-                CheckId.HTTPS_CERT, st, tr("HTTPS 证书已开启", "HTTPS certificates enabled"), detail,
+                CheckId.HTTPS_CERT, st, tr(S.public_access_https_certificates_enabled), detail,
                 action = if (st == CheckState.FAIL) CheckAction.RETRY_CHECK else CheckAction.NONE,
-                actionLabel = if (st == CheckState.FAIL) tr("重试", "Retry") else "",
+                actionLabel = if (st == CheckState.FAIL) tr(S.public_access_retry) else "",
             )
-            funnelItem = CheckItem(CheckId.FUNNEL_ACL, st, tr("Funnel 权限已开启", "Funnel ACL enabled"), detail)
-            port443Item = CheckItem(CheckId.FUNNEL_PORT_443, st, tr("443 端口可用于 Funnel", "Port 443 allowed for Funnel"), detail)
+            funnelItem = CheckItem(CheckId.FUNNEL_ACL, st, tr(S.public_access_funnel_acl_enabled), detail)
+            port443Item = CheckItem(CheckId.FUNNEL_PORT_443, st, tr(S.public_access_port_443_allowed_for_funnel), detail)
         } else {
             val serveUrl = funnelCheck.https.url?.takeIf { it.isNotBlank() }
             httpsItem = if (funnelCheck.https.ok) {
                 CheckItem(
                     CheckId.HTTPS_CERT,
                     CheckState.OK,
-                    tr("HTTPS 证书已开启", "HTTPS certificates enabled"),
-                    funnelCheck.dnsName?.takeIf { it.isNotBlank() } ?: tr("已开启", "Enabled"),
+                    tr(S.public_access_https_certificates_enabled),
+                    funnelCheck.dnsName?.takeIf { it.isNotBlank() } ?: tr(S.public_access_enabled),
                 )
             } else {
                 CheckItem(
                     id = CheckId.HTTPS_CERT,
                     state = CheckState.FAIL,
-                    title = tr("HTTPS 证书已开启", "HTTPS certificates enabled"),
+                    title = tr(S.public_access_https_certificates_enabled),
                     detail = funnelCheck.https.text?.takeIf { it.isNotBlank() }
                         ?: funnelCheck.https.error?.takeIf { it.isNotBlank() }
-                        ?: tr("需在 Tailscale 开启 HTTPS Certificates，完成后回到本页自动重查。", "Enable HTTPS Certificates in Tailscale, then return here to recheck automatically."),
+                        ?: tr(S.public_access_enable_https_certificates_in_tailscale),
                     action = CheckAction.OPEN_URL,
-                    actionLabel = if (serveUrl != null) tr("去开启 HTTPS", "Enable HTTPS") else tr("打开 Tailscale DNS", "Open Tailscale DNS"),
+                    actionLabel = if (serveUrl != null) tr(S.public_access_enable_https) else tr(S.public_access_open_tailscale_dns),
                     actionUrl = serveUrl ?: ADMIN_DNS_URL,
                 )
             }
@@ -318,25 +471,22 @@ object PublicAccess {
                 CheckItem(
                     CheckId.FUNNEL_ACL,
                     CheckState.OK,
-                    tr("Funnel 权限已开启", "Funnel ACL enabled"),
-                    tr("已允许当前设备使用 Funnel", "Funnel allowed for this device"),
+                    tr(S.public_access_funnel_acl_enabled),
+                    tr(S.public_access_funnel_allowed_for_this_device),
                 )
             } else {
                 CheckItem(
                     id = CheckId.FUNNEL_ACL,
                     state = CheckState.FAIL,
-                    title = tr("Funnel 权限已开启", "Funnel ACL enabled"),
+                    title = tr(S.public_access_funnel_acl_enabled),
                     detail = funnelCheck.funnel.text?.takeIf { it.isNotBlank() }
                         ?: funnelCheck.funnel.error?.takeIf { it.isNotBlank() }
-                        ?: tr("需在 Tailscale 策略中开启 Funnel 权限，完成后回到本页自动重查。", "Enable Funnel in your Tailscale policy, then return here to recheck automatically."),
+                        ?: tr(S.public_access_enable_funnel_in_your_tailscale),
                     action = CheckAction.OPEN_URL,
-                    actionLabel = if (funnelUrl != null) tr("去开启 Funnel", "Enable Funnel") else tr("打开 Tailscale ACL", "Open Tailscale ACL"),
+                    actionLabel = if (funnelUrl != null) tr(S.public_access_enable_funnel) else tr(S.public_access_open_tailscale_acl),
                     actionUrl = funnelUrl ?: ADMIN_ACL_URL,
                     copySnippet = if (funnelUrl == null) FUNNEL_NODE_ATTRS_SNIPPET else null,
-                    copyGuide = if (funnelUrl == null) tr(
-                        "切到 JSON editor，在最外层加上这段；已有 nodeAttrs 就只加中间那一条。",
-                        "Switch to the JSON editor and add this at the top level; if nodeAttrs already exists, add only the middle entry.",
-                    ) else null,
+                    copyGuide = if (funnelUrl == null) tr(S.public_access_switch_to_the_json_editor) else null,
                 )
             }
 
@@ -344,19 +494,19 @@ object PublicAccess {
                 CheckItem(
                     CheckId.FUNNEL_PORT_443,
                     CheckState.OK,
-                    tr("443 端口可用于 Funnel", "Port 443 allowed for Funnel"),
-                    tr("允许 443 端口", "Port 443 allowed"),
+                    tr(S.public_access_port_443_allowed_for_funnel),
+                    tr(S.public_access_port_443_allowed),
                 )
             } else {
                 CheckItem(
                     id = CheckId.FUNNEL_PORT_443,
                     state = CheckState.FAIL,
-                    title = tr("443 端口可用于 Funnel", "Port 443 allowed for Funnel"),
+                    title = tr(S.public_access_port_443_allowed_for_funnel),
                     detail = funnelCheck.port443.error?.takeIf { it.isNotBlank() }
                         ?: funnelCheck.port443.text?.takeIf { it.isNotBlank() }
-                        ?: tr("Tailscale 策略不允许 443 端口开启 Funnel。", "Tailscale policy does not allow port 443 for Funnel."),
+                        ?: tr(S.public_access_tailscale_policy_does_not_allow),
                     action = CheckAction.OPEN_URL,
-                    actionLabel = if (funnelUrl != null) tr("去开启", "Open Tailscale") else tr("打开 Tailscale ACL", "Open Tailscale ACL"),
+                    actionLabel = if (funnelUrl != null) tr(S.public_access_open_tailscale) else tr(S.public_access_open_tailscale_acl),
                     actionUrl = funnelUrl ?: ADMIN_ACL_URL,
                 )
             }
@@ -366,20 +516,17 @@ object PublicAccess {
             CheckItem(
                 CheckId.LOCKSCREEN,
                 CheckState.OK,
-                tr("手机已设置锁屏密码", "Phone screen lock is set"),
-                tr("可用于生物识别或锁屏密码确认", "Ready for biometric or screen-lock confirmation"),
+                tr(S.public_access_phone_screen_lock_is_set),
+                tr(S.public_access_ready_for_biometric_or_screen),
             )
         } else {
             CheckItem(
                 id = CheckId.LOCKSCREEN,
                 state = CheckState.FAIL,
-                title = tr("手机已设置锁屏密码", "Phone screen lock is set"),
-                detail = tr(
-                    "公网开启与客户端配对必须通过生物识别或锁屏密码确认，不允许长按确认。",
-                    "Enabling public access and approving cloud clients require biometric or PIN lock confirmation.",
-                ),
+                title = tr(S.public_access_phone_screen_lock_is_set),
+                detail = tr(S.public_access_enabling_public_access_and_approving),
                 action = CheckAction.OPEN_LOCKSCREEN,
-                actionLabel = tr("去设置锁屏密码", "Set screen lock"),
+                actionLabel = tr(S.public_access_set_screen_lock),
             )
         }
 
@@ -429,12 +576,12 @@ object PublicAccess {
      */
     fun cloudflareChecklist(cfg: Cloudflared.Config, deviceSecure: Boolean): ChecklistSnapshot {
         val tok = CheckItem(CheckId.CF_TOKEN, if (cfg.tunnelId != null) CheckState.OK else CheckState.FAIL,
-            tr("已填写隧道令牌", "Tunnel token entered"),
-            if (cfg.tunnelId != null) tr("隧道 ${cfg.tunnelId!!.take(8)}…", "Tunnel ${cfg.tunnelId!!.take(8)}…")
-            else tr("在 Cloudflare 新建隧道后，粘贴安装命令或令牌", "After creating a tunnel in Cloudflare, paste its install command or token"))
+            tr(S.public_access_tunnel_token_entered),
+            if (cfg.tunnelId != null) tr(S.public_access_tunnel, cfg.tunnelId!!.take(8))
+            else tr(S.public_access_after_creating_a_tunnel_in))
         val host = CheckItem(CheckId.CF_HOSTNAME, if (cfg.hostname != null) CheckState.OK else CheckState.FAIL,
-            tr("已填写公网域名", "Public hostname entered"),
-            cfg.hostname ?: tr("隧道里“公共主机名”添加的域名，例如 phone.example.com", "The hostname added under the tunnel's Public Hostname, e.g. phone.example.com"))
+            tr(S.public_access_public_hostname_entered),
+            cfg.hostname ?: tr(S.public_access_the_hostname_added_under_the))
         val items = listOf(tok, host, lockItem(deviceSecure))
         return ChecklistSnapshot(items, items.all { it.state == CheckState.OK }, checking = false, shouldWait = false, dnsName = cfg.hostname)
     }
@@ -442,23 +589,23 @@ object PublicAccess {
     /** The ngrok checklist: authtoken, domain, screen lock; connection and self-test are shown live ([Ngrok.status]). */
     fun ngrokChecklist(cfg: Ngrok.Config, deviceSecure: Boolean): ChecklistSnapshot {
         val tok = CheckItem(CheckId.NGROK_TOKEN, if (cfg.token != null) CheckState.OK else CheckState.FAIL,
-            tr("已填写 authtoken", "Authtoken entered"),
-            if (cfg.token != null) tr("已保存（${cfg.token.take(4)}…）", "Saved (${cfg.token.take(4)}…)")
-            else tr("ngrok 后台 Your Authtoken 页面复制", "Copy it from Your Authtoken in the ngrok dashboard"))
+            tr(S.public_access_authtoken_entered),
+            if (cfg.token != null) tr(S.public_access_saved, cfg.token.take(4))
+            else tr(S.public_access_copy_it_from_your_authtoken))
         val dom = CheckItem(CheckId.NGROK_DOMAIN, if (cfg.domain != null) CheckState.OK else CheckState.FAIL,
-            tr("已填写固定域名", "Static domain entered"),
-            cfg.domain ?: tr("ngrok 后台 Domains 页面里的域名（免费账号有一个），例如 name.ngrok-free.app", "The domain under Domains in the ngrok dashboard (free accounts get one), e.g. name.ngrok-free.app"))
+            tr(S.public_access_static_domain_entered),
+            cfg.domain ?: tr(S.public_access_the_domain_under_domains_in))
         val items = listOf(tok, dom, lockItem(deviceSecure))
         return ChecklistSnapshot(items, items.all { it.state == CheckState.OK }, checking = false, shouldWait = false, dnsName = cfg.domain)
     }
 
     private fun lockItem(deviceSecure: Boolean): CheckItem {
         return CheckItem(CheckId.LOCKSCREEN, if (deviceSecure) CheckState.OK else CheckState.FAIL,
-            tr("手机已设置锁屏密码", "Phone screen lock is set"),
-            if (deviceSecure) tr("可用于生物识别或锁屏密码确认", "Ready for biometric or screen-lock confirmation")
-            else tr("公网开启与客户端配对必须通过生物识别或锁屏密码确认。", "Enabling public access and approving cloud clients require biometric or PIN confirmation."),
+            tr(S.public_access_phone_screen_lock_is_set),
+            if (deviceSecure) tr(S.public_access_ready_for_biometric_or_screen)
+            else tr(S.public_access_enabling_public_access_and_approving_2),
             action = if (deviceSecure) CheckAction.NONE else CheckAction.OPEN_LOCKSCREEN,
-            actionLabel = if (deviceSecure) "" else tr("去设置锁屏密码", "Set screen lock"))
+            actionLabel = if (deviceSecure) "" else tr(S.public_access_set_screen_lock))
     }
 
     @Synchronized private fun ensureCfOrigin(ctx: Context) {
@@ -471,9 +618,37 @@ object PublicAccess {
 
     @Synchronized private fun stopCfOrigin() { cfOrigin?.stop(); cfOrigin = null }
 
-    /** Start the current channel's tunnel (and what it forwards to). */
+    /** Start the current channel's tunnel (App-hosted or Gate-hosted when On-Demand Public MCP wake is enabled). */
     private fun startTunnel(app: Context) {
         val t = channel.tunnel ?: return
+        if (shouldUseGatePublic(app)) {
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                gateIo.execute { runCatching { startTunnel(app) } }
+                return
+            }
+            if (t === Cloudflared) {
+                val intPort = ensureGateCfOrigin(app)
+                val bound = if (intPort != null) {
+                    com.kilon.agentvscreen.core.VScreenRemoteDisplay.gateConfigurePublic(Cloudflared.ORIGIN_PORT, intPort).getOrNull()
+                } else null
+                if (bound != null && bound > 0 && Cloudflared.startInGate(app)) {
+                    gatePublicActive = true
+                    AppLogger.info(TAG, "Cloudflare public MCP wake active on 127.0.0.1:$bound -> internal $intPort")
+                    return
+                }
+                stopGatePublicOffMain()
+                stopCfOrigin()
+            } else if (t === Ngrok) {
+                val listenPort = gatePublicListenPort(app)
+                if (listenPort != null && Ngrok.startInGate(app, listenPort)) {
+                    AppLogger.info(TAG, "ngrok public MCP wake active on 127.0.0.1:$listenPort -> internal ${server?.boundPort}")
+                    return
+                }
+                stopGatePublicOffMain()
+                stopServer()
+            }
+        }
+        stopGatePublicOffMain()
         ensureServer(app)
         if (t === Cloudflared) ensureCfOrigin(app)
         t.start(app)
@@ -511,6 +686,8 @@ object PublicAccess {
     fun sync(ctx: Context) {
         if (ThermalGuard.locked) return
         val app = ctx.applicationContext
+        // 2.0.4: on demand the service (and with it the 24 h check) can sleep for days: check before coming back online.
+        checkIdle(app)
         val tunnel = channel.tunnel.takeIf { enabled }
         stopTunnels("channel ${channel.key}, enabled=$enabled", keep = tunnel)
         if (tunnel != null) {
@@ -519,11 +696,21 @@ object PublicAccess {
             return
         }
         if (enabled && ApiConfig.tailnetControlUrl == null && ApiConfig.tailnetMode == Tailnet.Mode.BUILTIN) {
-            ensureServer(app)
+            if (shouldUseGatePublic(app)) {
+                if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                    gateIo.execute { runCatching { gatePublicListenPort(app) } }
+                } else {
+                    gatePublicListenPort(app)
+                }
+            } else {
+                stopGatePublicOffMain()
+                ensureServer(app)
+            }
             showOngoingNotification(app)
         } else {
             if (enabled) disable(app, "tailnet_unavailable")
             else {
+                stopGatePublicOffMain()
                 stopServer()
                 cancelOngoingNotification(app)
             }
@@ -531,9 +718,28 @@ object PublicAccess {
     }
 
     fun onServiceDestroyed(ctx: Context) {
-        stopTunnels("service destroyed")
+        val app = ctx.applicationContext
+        if (ServiceControl.now(app) == ServiceControl.State.HIDDEN && shouldUseGatePublic(app)) {
+            // Keep Gate's public wake-forwarder (18790 / 18785) and Gate-hosted tunnel alive across On-Demand sleep.
+            Cloudflared.pausePollerForSleep()
+            Ngrok.pausePollerForSleep()
+            stopCfOrigin()
+            stopServer()
+            cancelOngoingNotification(app)
+            AppLogger.info(TAG, "on demand sleep: keeping Gate public MCP wake alive (channel=${channel.key})")
+            return
+        }
+        stopAllIncludingGate(app, "service destroyed")
+    }
+
+    /** Unconditionally tear down both App-side and Gate-side public tunnels & forwarder (used on Off/BLOCKED/disable). */
+    fun stopAllIncludingGate(ctx: Context, why: String) {
+        val app = ctx.applicationContext
+        stopTunnels(why)
+        stopGatePublicOffMain()
         stopServer()
-        cancelOngoingNotification(ctx.applicationContext)
+        clearGateSecret()
+        cancelOngoingNotification(app)
     }
 
     /** Enable public MCP after warning + `Risk.PUBLIC_ENABLE` biometric/PIN confirmation (7.4). */
@@ -543,6 +749,7 @@ object PublicAccess {
         val now = clock()
         val ver = currentVersionCode()
         lastActivityAt = now
+        lastActivityMonoAt = monoAt(now)
         _enabled.value = true
         prefs?.edit()
             ?.putBoolean(KEY_ENABLED, true)
@@ -550,12 +757,16 @@ object PublicAccess {
             ?.putLong(KEY_LAST_ACTIVITY, now)
             ?.apply()
         if (startServerOnEnable) {
-            if (channel.tunnel != null) startTunnel(app) else ensureServer(app)
+            // 2.0.4 ([Reach]): public access lives in the service. Started here without it (on demand, asleep), the
+            // tunnel ran in a bare process: no foreground service, no 24 h check, and Funnel without its Tailscale
+            // node. Now the service is woken and brings it up ([sync]); if the service is off it stays open, offline.
+            if (HostService.isAlive) { if (channel.tunnel != null) startTunnel(app) else ensureServer(app) }
+            else ServiceControl.wake(app, "public access")
         }
         showOngoingNotification(app)
         Audit.security("public_enabled", "v=$ver channel=${channel.key}")
         AppLogger.info(TAG, "public access enabled (port=$boundPort)")
-        if (startServerOnEnable && channel == Channel.TAILSCALE && ApiConfig.tailnetMode == Tailnet.Mode.BUILTIN && ApiConfig.tailnetControlUrl == null) {
+        if (startServerOnEnable && HostService.isAlive && channel == Channel.TAILSCALE && ApiConfig.tailnetMode == Tailnet.Mode.BUILTIN && ApiConfig.tailnetControlUrl == null) {
             Thread({ Tailnet.restart(app) }, "vscreen-public-ts-restart").apply { isDaemon = true }.start()
         }
     }
@@ -567,10 +778,9 @@ object PublicAccess {
         val app = ctx.applicationContext
         val wasOn = _enabled.value
         _enabled.value = false
+        closePairingWindow()
         prefs?.edit()?.putBoolean(KEY_ENABLED, false)?.apply()
-        stopTunnels("disabled: $why")
-        stopServer()
-        cancelOngoingNotification(app)
+        stopAllIncludingGate(app, "disabled: $why")
         if (notifyIdle) showIdleClosedNotification(app)
         if (wasOn) {
             Audit.security("public_disabled", why)
@@ -581,10 +791,13 @@ object PublicAccess {
         }
     }
 
-    /** Record activity from any valid public HTTP request for the 24 h idle auto-close timer. */
+    /** Record authenticated public activity (valid MCP Bearer or HTTP 200 /oauth/token) for the 24 h idle auto-close timer. */
     fun noteActivity() {
         val now = clock()
-        if (now - lastActivityAt >= 60_000L || lastActivityAt == 0L) {
+        val tick = monoAt(now)
+        val lastTick = lastActivityMonoAt
+        lastActivityMonoAt = tick
+        if (lastTick == null || tick - lastTick >= 60_000L) {
             lastActivityAt = now
             prefs?.edit()?.putLong(KEY_LAST_ACTIVITY, now)?.apply()
         } else {
@@ -592,15 +805,21 @@ object PublicAccess {
         }
     }
 
-    /** Called periodically by [HostService]; auto-closes Funnel after 24 h of public inactivity (7.4). */
+    /** Called periodically by [HostService]; auto-closes public access after 24 h without authenticated public activity (7.4). */
     fun checkIdle(ctx: Context, nowMs: Long = clock()): Boolean {
         if (!enabled) return false
+        val tick = monoAt(nowMs)
         val last = lastActivityAt
         if (last <= 0L) {
             lastActivityAt = nowMs
+            lastActivityMonoAt = tick
             return false
         }
-        if (nowMs - last >= IDLE_CLOSE_MS) {
+        val lastTick = lastActivityMonoAt
+        val age = if (lastTick != null) tick - lastTick
+            else if (last <= nowMs) nowMs - last else IDLE_CLOSE_MS // persisted stamp from the future
+        if (age < IDLE_CLOSE_MS && lastTick == null) lastActivityMonoAt = tick - age
+        if (age >= IDLE_CLOSE_MS) {
             disable(ctx.applicationContext, "idle_24h", notifyIdle = true)
             return true
         }
@@ -626,29 +845,20 @@ object PublicAccess {
         val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         return when {
             text.contains("HTTPS must be enabled") -> FunnelMessage(
-                title = tr("Tailscale 未开启 HTTPS 证书", "HTTPS certificates are not enabled in Tailscale"),
-                fix = tr(
-                    "在 Tailscale 管理页 › DNS 中开启 HTTPS Certificates，然后关闭再重新开启公网接入。",
-                    "Enable HTTPS Certificates under Tailscale Admin › DNS, then turn public access off and on again.",
-                ),
+                title = tr(S.public_access_https_certificates_are_not_enabled),
+                fix = tr(S.public_access_enable_https_certificates_under_tailscal),
             )
             text.contains("\"funnel\" node attribute not set") -> FunnelMessage(
-                title = tr("Tailscale ACL 未开启 Funnel 权限", "Funnel is not enabled in Tailscale ACL"),
-                fix = tr(
-                    "在 Tailscale 管理页 › Access Controls 中为该设备开启 funnel 节点属性（nodeAttrs），然后重试。",
-                    "Grant the \"funnel\" node attribute in Tailscale Admin › Access Controls for this device, then retry.",
-                ),
+                title = tr(S.public_access_funnel_is_not_enabled_in),
+                fix = tr(S.public_access_grant_the_funnel_node_attribute),
             )
             text.contains("port 443 is not allowed") -> FunnelMessage(
-                title = tr("Tailscale 不允许 443 端口开启 Funnel", "Port 443 is not allowed for Funnel"),
-                fix = tr(
-                    "在 Tailscale 管理页的 ACL / Funnel 配置中允许 443 端口，然后重试。",
-                    "Allow port 443 in your Tailscale Admin ACL / Funnel policy, then retry.",
-                ),
+                title = tr(S.public_access_port_443_is_not_allowed),
+                fix = tr(S.public_access_allow_port_443_in_your),
             )
             else -> FunnelMessage(
-                title = tr("Funnel 启动失败", "Funnel failed to start"),
-                fix = text + "\n" + tr("在 Tailscale 管理页确认 HTTPS 和 Funnel 已开启", "Confirm HTTPS and Funnel are enabled in Tailscale Admin"),
+                title = tr(S.public_access_funnel_failed_to_start),
+                fix = text + "\n" + tr(S.public_access_confirm_https_and_funnel_are),
             )
         }
     }
@@ -660,7 +870,7 @@ object PublicAccess {
             nm.createNotificationChannel(
                 NotificationChannel(
                     NOTE_CHANNEL,
-                    tr("公网接入状态", "Public access status"),
+                    tr(S.public_access_public_access_status),
                     NotificationManager.IMPORTANCE_DEFAULT,
                 ),
             )
@@ -692,17 +902,21 @@ object PublicAccess {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             val addr = mcpUrl()
-            val title = when (funnelState) {
-                "on" -> tr("公网接入已开启", "Public access is on")
-                "cert" -> tr("公网接入正在申请证书", "Public access: fetching certificate")
-                "error" -> tr("公网接入启动失败", "Public access failed to start")
-                else -> tr("公网接入启动中", "Public access starting")
+            val chTitle = channel.title
+            val isTunnel = channel.tunnel != null
+            val title = when {
+                isTunnel -> tr(S.public_access_public_access_is_on_2, chTitle)
+                funnelState == "on" -> tr(S.public_access_public_access_is_on)
+                funnelState == "cert" -> tr(S.public_access_public_access_fetching_certificate)
+                funnelState == "error" -> tr(S.public_access_public_access_failed_to_start)
+                else -> tr(S.public_access_public_access_starting)
             }
-            val body = when (funnelState) {
-                "on" -> addr ?: tr("正在通过 Tailscale Funnel 提供公网 MCP 入口；不使用时可随时关闭。", "Serving public MCP via Tailscale Funnel; tap Off when not needed.")
-                "cert" -> tr("正在申请 HTTPS 证书，首次约 30–60 秒。", "Requesting HTTPS certificate; first time takes ~30–60 seconds.")
-                "error" -> Tailnet.status.value.funnelReason ?: tr("请打开 App 查看原因", "Open the app to inspect the error")
-                else -> addr ?: tr("正在启动 Tailscale Funnel…", "Starting Tailscale Funnel…")
+            val body = when {
+                isTunnel -> addr ?: tr(S.public_access_serving_public_mcp_via_tap, chTitle)
+                funnelState == "on" -> addr ?: tr(S.public_access_serving_public_mcp_via_tap, chTitle)
+                funnelState == "cert" -> tr(S.public_access_requesting_https_certificate_first_time)
+                funnelState == "error" -> Tailnet.status.value.funnelReason ?: tr(S.public_access_open_the_app_to_inspect)
+                else -> addr ?: tr(S.public_access_starting, chTitle)
             }
             val n = NotificationCompat.Builder(ctx, NOTE_CHANNEL)
                 .setSmallIcon(com.kilon.agentvscreen.R.drawable.ic_stat)
@@ -711,7 +925,7 @@ object PublicAccess {
                 .setContentIntent(openPublicIntent(ctx))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .addAction(0, tr("关闭", "Off"), offPi)
+                .addAction(0, tr(S.overview_off), offPi)
                 .build()
             nm.notify(NOTE_ON_ID, n)
         }
@@ -719,7 +933,7 @@ object PublicAccess {
 
     /** Called when tsbridge reports a new Funnel state so the ongoing notification reflects real cert/on readiness (A.3 / C1). */
     fun onFunnelStateChanged(ctx: Context, funnelState: String?) {
-        if (enabled) showOngoingNotification(ctx.applicationContext, funnelState)
+        if (enabled && channel == Channel.TAILSCALE) showOngoingNotification(ctx.applicationContext, funnelState)
     }
 
     private fun cancelOngoingNotification(ctx: Context) {
@@ -736,8 +950,8 @@ object PublicAccess {
             ensureChannel(nm)
             val n = NotificationCompat.Builder(ctx, NOTE_CHANNEL)
                 .setSmallIcon(com.kilon.agentvscreen.R.drawable.ic_stat)
-                .setContentTitle(tr("公网接入已自动关闭", "Public access turned off automatically"))
-                .setContentText(tr("24 小时没有任何公网请求，已关闭 Funnel。需要时可在设置里重新开启。", "No public requests for 24 hours, so Funnel was turned off. Re-enable in Settings when needed."))
+                .setContentTitle(tr(S.public_access_public_access_turned_off_automatically))
+                .setContentText(tr(S.public_access_no_authenticated_public_requests_for, channel.title))
                 .setContentIntent(openPublicIntent(ctx))
                 .setAutoCancel(true)
                 .build()
@@ -747,11 +961,17 @@ object PublicAccess {
 
     internal fun resetForTests() {
         stopServer()
+        gatePublicActive = false
         _enabled.value = false
         savedConsentVersion = 0
         _riskConsentAccepted.value = false
+        synchronized(pairingWindowLock) {
+            clearPairingWindow()
+            _strictPairingWindow.value = false
+        }
         lastActivityAt = 0L
-        clock = { System.currentTimeMillis() }
+        lastActivityMonoAt = null
+        clock = wallClock
         currentVersionCode = { BuildConfig.VERSION_CODE }
         postNotifications = false
         startServerOnEnable = true

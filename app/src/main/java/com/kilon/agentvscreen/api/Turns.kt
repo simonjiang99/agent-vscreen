@@ -1,5 +1,6 @@
 package com.kilon.agentvscreen.api
 
+import com.kilon.agentvscreen.S
 import com.kilon.agentvscreen.tr
 
 import android.os.Handler
@@ -17,8 +18,8 @@ import com.kilon.agentvscreen.core.BackgroundOperation
 object Turns {
     @Volatile var quietMs: Long = 180_000L
     private val main by lazy { Handler(Looper.getMainLooper()) }
-    private val inFlight = HashMap<String, Int>()
-    private val active = HashSet<String>()
+    internal class Turn(val sid: String) { var running = 0 }
+    private val active = HashMap<String, Turn>()
     private val enders = HashMap<String, Runnable>()
     private val quietSince = HashMap<String, Long>()
     private val doneAsked = HashSet<String>()
@@ -43,22 +44,35 @@ object Turns {
 
     internal fun resetTurnsForTest() { synchronized(this) { turns.clear() } }
 
-    fun begin(sid: String) {
-        val start = synchronized(this) {
+    /** True while [sid] has an active turn (in-flight command or within its quiet window). */
+    fun isActive(sid: String): Boolean = synchronized(this) { sid in active }
+
+    internal fun begin(sid: String) = beginCommand(sid, passive = false)
+
+    /** Passive reads only join an existing turn. Keep its identity across asynchronous completion. */
+    internal fun beginCommand(sid: String, passive: Boolean): Turn? {
+        val start: Boolean
+        val turn = synchronized(this) {
+            start = sid !in active
+            if (passive && start) return null
             enders.remove(sid)?.let { main.removeCallbacks(it) }
-            inFlight[sid] = (inFlight[sid] ?: 0) + 1
             quietSince.remove(sid)
-            active.add(sid)
+            active.getOrPut(sid) { Turn(sid) }.also {
+                it.running++
+                BackgroundOperation.commandsInFlight++
+            }
         }
         if (start || !BackgroundOperation.isTaskActive(sid)) BackgroundOperation.onTaskStarted(sid)
+        return turn
     }
 
-    fun end(sid: String) {
+    internal fun endCommand(turn: Turn?) {
+        val sid = turn?.sid ?: return
         val now = synchronized(this) {
-            val n = ((inFlight[sid] ?: 1) - 1).coerceAtLeast(0)
-            // 1.4.2-beta6: a session with nothing running leaves no entry behind (one per caller ever seen, before).
-            if (n > 0) { inFlight[sid] = n; return }
-            inFlight.remove(sid)
+            // A force-finished command cannot extend (or decrement) a new turn of the same session.
+            if (active[sid] !== turn) return
+            BackgroundOperation.commandsInFlight--
+            if (--turn.running > 0) return
             quietSince[sid] = SystemClock.elapsedRealtime()
             if (doneAsked.remove(sid)) true else {
                 val r = Runnable { finish(sid) }
@@ -77,7 +91,7 @@ object Turns {
     fun finish(sid: String) {
         synchronized(this) {
             enders.remove(sid)?.let { main.removeCallbacks(it) }
-            if ((inFlight[sid] ?: 0) > 0) return
+            if ((active[sid]?.running ?: 0) > 0) return
             active.remove(sid)
             quietSince.remove(sid)
             turns.remove(sid)
@@ -87,15 +101,53 @@ object Turns {
         BackgroundOperation.onTaskFinished(sid)
     }
 
+    /**
+     * Force-end [sid]'s turn immediately even if a command is still marked in-flight (e.g. user clicked
+     * "Prioritize another agent" or "Release screen" from the app UI).
+     */
+    fun forceFinish(sid: String) {
+        if (sid.isEmpty()) return
+        synchronized(this) {
+            enders.remove(sid)?.let { main.removeCallbacks(it) }
+            BackgroundOperation.commandsInFlight -= active.remove(sid)?.running ?: 0
+            quietSince.remove(sid)
+            doneAsked.remove(sid)
+            turns.remove(sid)
+        }
+        com.kilon.agentvscreen.cmd.PageBook.clear(sid)
+        com.kilon.agentvscreen.cmd.Loud.clear(sid)
+        BackgroundOperation.onTaskFinished(sid)
+    }
+
+    /** End every active/in-flight turn immediately (service turned off / stopAndRelease). */
+    fun finishAll() {
+        val all = synchronized(this) {
+            val sids = active.keys.toList()
+            enders.values.forEach { main.removeCallbacks(it) }
+            enders.clear()
+            active.clear()
+            quietSince.clear()
+            doneAsked.clear()
+            turns.clear()
+            BackgroundOperation.commandsInFlight = 0
+            sids
+        }
+        all.forEach { sid ->
+            com.kilon.agentvscreen.cmd.PageBook.clear(sid)
+            com.kilon.agentvscreen.cmd.Loud.clear(sid)
+            BackgroundOperation.onTaskFinished(sid)
+        }
+    }
+
     /** For BUSY: is the owner running a command, or how long until its quiet window ends. */
     fun describe(sid: String): String = synchronized(this) {
-        val running = inFlight[sid] ?: 0
+        val running = active[sid]?.running ?: 0
         val since = quietSince[sid]
         when {
-            running > 0 -> tr("（它有命令正在执行，执行完后再安静 ${fmt(quietMs)} 才自动让出）", " (it has a command running; it gives way after ${fmt(quietMs)} of quiet once that finishes)")
+            running > 0 -> tr(S.turns_it_has_a_command_running, fmt(quietMs))
             since != null && sid in active -> {
                 val quiet = SystemClock.elapsedRealtime() - since
-                tr("（它的上一条命令 ${fmt(quiet)}前结束，再安静 ${fmt((quietMs - quiet).coerceAtLeast(0))} 自动让出）", " (its last command ended ${fmt(quiet)} ago; it gives way after ${fmt((quietMs - quiet).coerceAtLeast(0))} more of quiet)")
+                tr(S.turns_its_last_command_ended_ago, fmt(quiet), fmt((quietMs - quiet).coerceAtLeast(0)))
             }
             else -> ""
         }
@@ -103,15 +155,15 @@ object Turns {
 
     /** Milliseconds left before [sid]'s turn ends by itself (null: no turn, or a command is running). */
     fun leftMs(sid: String): Long? = synchronized(this) {
-        if ((inFlight[sid] ?: 0) > 0 || sid !in active) return null
+        if (active[sid]?.running != 0) return null
         val since = quietSince[sid] ?: return null
         (quietMs - (SystemClock.elapsedRealtime() - since)).coerceAtLeast(0)
     }
 
     private fun fmt(ms: Long): String {
         val s = (ms / 1000).toInt()
-        return if (s >= 60) tr("${s / 60} 分 ${s % 60} 秒", "${s / 60} min ${s % 60} s") else tr("$s 秒", "$s s")
+        return if (s >= 60) tr(S.turns_min_s, s / 60, s % 60) else tr(S.turns_s, s)
     }
 
-    fun sessions(): Set<String> = synchronized(this) { active.toSet() }
+    fun sessions(): Set<String> = synchronized(this) { active.keys.toSet() }
 }

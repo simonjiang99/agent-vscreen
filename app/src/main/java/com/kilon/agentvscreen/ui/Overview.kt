@@ -1,12 +1,15 @@
 package com.kilon.agentvscreen.ui
 
+import com.kilon.agentvscreen.S
 import androidx.compose.foundation.border
 
 import androidx.compose.material.icons.filled.Check
 
-import androidx.compose.material.icons.filled.Block
-
-import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.Close
 
 import androidx.compose.material.icons.filled.Fullscreen
 
@@ -42,6 +45,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -80,13 +84,21 @@ import androidx.compose.ui.unit.sp
 import com.kilon.agentvscreen.core.BackgroundOperation
 import com.kilon.agentvscreen.core.TaskLog
 import com.kilon.agentvscreen.core.VScreenRules
+import com.kilon.agentvscreen.api.AgentLedger
+import com.kilon.agentvscreen.api.Tokens
 import com.kilon.agentvscreen.host.HostService
+import com.kilon.agentvscreen.host.Liveness
+import com.kilon.agentvscreen.host.Privileged
+import com.kilon.agentvscreen.host.Tailnet
 import com.kilon.agentvscreen.host.Readiness
 import com.kilon.agentvscreen.host.ServiceControl
 import com.kilon.agentvscreen.host.Wake
 import com.kilon.agentvscreen.tr
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
@@ -116,23 +128,41 @@ fun OverviewTab(bottom: Dp) {
     val ctx = LocalContext.current
     val app = LocalApp.current
     val nav = LocalNav.current
-    val s by BackgroundOperation.state.collectAsState()
-    var beat by remember { mutableIntStateOf(0) }
-    LaunchedEffect(Unit) { while (true) { delay(2_000); beat++ } }
+    val s by BackgroundOperation.state.collectWhileVisible()
     var health by remember { mutableStateOf<List<Readiness.Item>>(emptyList()) }
-    var tasks by remember { mutableStateOf<List<TaskLog.Task>>(emptyList()) }
-    var used by remember { mutableStateOf(true) }
-    LaunchedEffect(beat, app.tick) {
-        withContext(Dispatchers.IO) {
-            tasks = TaskLog.recent(3); used = everConnected()
-            health = runCatching { Readiness.now(ctx) }.getOrDefault(emptyList())
-        }
+    var tasks by remember { mutableStateOf<List<TaskLog.Card>>(emptyList()) }
+    var taskSeen by remember { mutableStateOf(true) }
+    val seenLedger by remember {
+        AgentLedger.snap.map { it.rememberedAt > 0 || it.lastLocalAt > 0 || it.lastRemoteAt > 0 }.distinctUntilChanged()
+    }.collectWhileVisible(false)
+    val seenToken by remember {
+        Tokens.list.map { tokens -> tokens.any { it.lastUsedAt > 0 } }.distinctUntilChanged()
+    }.collectWhileVisible(false)
+    val used = taskSeen || seenLedger || seenToken
+    ObserveUiUpdates(sources = listOf(TaskLog.revision)) {
+        val snapshot = withContext(Dispatchers.IO) { TaskLog.cards(3) to TaskLog.everUsed() }
+        tasks = snapshot.first
+        taskSeen = snapshot.second
+    }
+    val apiPrefs = remember(ctx) { ctx.getSharedPreferences("agent_vscreen_api", android.content.Context.MODE_PRIVATE) }
+    val readinessInputs = remember {
+        BackgroundOperation.state.map { Triple(it.privilege, it.connection, it.userStopped) }.distinctUntilChanged()
+    }
+    val tailnetPhase = remember {
+        Tailnet.status.map { listOf(it.state, it.loggedIn, it.connecting, it.linkUp) }.distinctUntilChanged()
+    }
+    ObserveUiUpdates(ctx, sources = listOf(
+        readinessInputs, HostService.alive, Liveness.revision, ServiceControl.state, Privileged.snapshot,
+        tailnetPhase, preferenceChanges(apiPrefs, "tailnet_mode", "tailnet"),
+    )) {
+        val snapshot = withContext(Dispatchers.IO) { runCatching { Readiness.now(ctx) }.getOrNull() }
+        if (snapshot != null) health = snapshot
     }
     var shield by remember { mutableStateOf(false) }
     val mode = modeOf(s)
     // What only the user can fix. A stop the user pressed is not "broken": the stage says it and offers to resume.
     // 1.4.0-beta4: a service the user turned off is their choice, not a fault: the stage says so (no fix card).
-    val svc by ServiceControl.state.collectAsState()
+    val svc by ServiceControl.state.collectWhileVisible()
     val off = svc == ServiceControl.State.BLOCKED
     val problems = health.filter { it.code != "user_stopped" && it.code != "service_off" && (it.blocking || it.code in setOf("no_accessibility", "accessibility_cannot_see_display", "frozen_in_background")) }
     val setupLeft = app.items.isNotEmpty() && !app.allOk
@@ -144,28 +174,29 @@ fun OverviewTab(bottom: Dp) {
     }
     val lastApp = appOf(tasks.firstOrNull()?.pkg).first
     val title = when (home) {
-        Home.ACTING -> s.agentTitle ?: (lastApp?.let { tr("正在${it}里操作", "Working in $it") } ?: Palette.word(mode))
-        Home.IDLE -> if (off) tr("服务已关闭", "Service off") else if (s.userStopped) tr("你停止了 AI", "You stopped the AI") else tr("待命中", "Standing by")
-        Home.BROKEN -> tr("需要你处理", "Needs you")
-        Home.FIRST -> tr("接上你的 agent", "Connect your agent")
+        Home.ACTING -> s.agentTitle ?: (lastApp?.let { tr(S.overview_working_in, it) } ?: Palette.word(mode))
+        Home.IDLE -> if (off) tr(S.overview_service_off) else if (s.userStopped) tr(S.look_agent_stopped) else tr(S.overview_standby)
+        Home.BROKEN -> tr(S.overview_needs_you)
+        Home.FIRST -> tr(S.overview_connect_an_agent)
     }
     val eyebrow = when (home) {
         Home.ACTING -> Palette.word(mode) + (s.ownerSessionId?.let { " · " + com.kilon.agentvscreen.api.Agents.nameOfSession(it) } ?: "")
-        Home.IDLE -> if (app.serviceOn) tr("agent 随时连得上", "Agents can connect any time") else ServiceControl.title(ctx)
-        Home.BROKEN -> tr("agent 现在用不了副屏", "Agents cannot use the screen right now")
-        Home.FIRST -> tr("还没有 agent 用过", "No agent has used it yet")
+        Home.IDLE -> if (app.serviceOn) tr(S.overview_agents_can_connect_any_time) else ServiceControl.title(ctx)
+        // 2.0.5: a warning (frozen in the background, accessibility off…) does not stop commands: say so.
+        Home.BROKEN -> if (problems.any { it.blocking }) tr(S.overview_agents_cannot_use_the_background)
+            else tr(S.overview_agents_can_still_use_the_background)
+        Home.FIRST -> tr(S.overview_no_agent_has_used_it)
     }
 
-    MiuixPage(title, back = false, bottom = bottom, lead = { StatusPill(eyebrow, mode, home) }, marqueeTitle = home == Home.ACTING, actions = {
-        IconButton(onClick = { shield = true }, modifier = Modifier.padding(end = 12.dp)) { Icon(Icons.Filled.PowerSettingsNew, tr("服务", "Service")) }
+    MiuixPage(title, back = false, bottom = bottom, lead = { folded -> StatusPill(eyebrow, mode, home, folded) }, marqueeTitle = home == Home.ACTING, actions = {
+        IconButton(onClick = { shield = true }, modifier = Modifier.padding(end = 12.dp)) { Icon(Icons.Filled.PowerSettingsNew, tr(S.overview_service)) }
     }) {
         NeedsGroup()
-
         val stage = @Composable { m: Modifier ->
             AnimatedContent(home, modifier = m, transitionSpec = { fadeIn(tween(260)) togetherWith fadeOut(tween(200)) }, label = "stage") { h ->
                 Box(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
                     when (h) {
-                        Home.ACTING, Home.IDLE -> Stage(s, mode, tasks.firstOrNull(), off) { shield = true }
+                        Home.ACTING, Home.IDLE -> Stage(s, mode, tasks.firstOrNull(), off, svc == ServiceControl.State.HIDDEN) { shield = true }
                         Home.BROKEN -> FixCard(problems, setupLeft)
                         Home.FIRST -> FirstUse(setupLeft)
                     }
@@ -177,20 +208,13 @@ fun OverviewTab(bottom: Dp) {
             // what is left, until then.
             val agentsNow by com.kilon.agentvscreen.api.AgentLedger.agents.collectAsState()
             if (home != Home.FIRST && agentsNow.values.any { it.lastCallAt > 0 } && agentsNow.values.none { it.remembered }) {
-                Card(Modifier.padding(horizontal = 12.dp, vertical = 6.dp).fillMaxWidth().clickable { nav.tab(TAB_CONNECT) }, insideMargin = PaddingValues(16.dp)) {
-                    Text(tr("下一步：让 agent 记下说明", "Next: have the agent save the note"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                    Text(tr("它连上了，但还没说把说明存在哪。不存的话，新对话里它可能不知道自己能用手机。点这里看是哪个 agent。",
-                        "It connected but has not said where it saved the note; without it, new conversations may not know they can use the phone. Tap to see which agent."),
-                        fontSize = 13.sp, lineHeight = 19.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-                }
+                Text(tr(S.overview_next_have_the_agent_save), fontSize = 14.sp, color = MiuixTheme.colorScheme.primary,
+                    modifier = Modifier.fillMaxWidth().clickable { nav.tab(TAB_CONNECT) }.padding(horizontal = Edge.text, vertical = 12.dp))
             }
             if (home != Home.FIRST) {
-                NextUp(beat, app.tick)
+                NextUp()
                 if (tasks.isNotEmpty()) {
-                    Row(Modifier.fillMaxWidth().padding(end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        SmallTitle(tr("最近", "Just now"), modifier = Modifier.weight(1f))
-                        LinkButton(onClick = { nav.tab(TAB_RECORDS) }) { Text(tr("全部记录", "All records")) }
-                    }
+                    SectionHeader(tr(S.overview_just_now), tr(S.overview_all_records)) { nav.tab(TAB_RECORDS) }
                     Card(Modifier.padding(horizontal = 12.dp).fillMaxWidth(), insideMargin = PaddingValues(0.dp)) {
                         tasks.forEach { t -> TaskRow(t) { nav.go(Route.Task(t.id)) } }
                     }
@@ -215,12 +239,13 @@ fun OverviewTab(bottom: Dp) {
  * landscape screen gets the card's full width with the words under it instead of a sliver beside them.
  */
 @Composable
-private fun Stage(s: BackgroundOperation.State, mode: Mode, last: TaskLog.Task?, off: Boolean = false, power: () -> Unit = {}) {
+private fun Stage(s: BackgroundOperation.State, mode: Mode, last: TaskLog.Card?, off: Boolean = false, onDemand: Boolean = false, power: () -> Unit = {}) {
     val ctx = LocalContext.current
     val live = s.displayId != null && !s.idle
     val ratio = if (s.screenHeight > 0) s.screenWidth.toFloat() / s.screenHeight else 0.45f
     val (app, icon) = appOf(last?.takeIf { it.running }?.pkg)
-    val open = { MainDisplay.start(ctx, Intent(ctx, FullscreenActivity::class.java)) }
+    val appCtx = ctx.applicationContext
+    val open = { Surface.openLive(appCtx) }
     val picture = @Composable { m: Modifier ->
         Box(m.aspectRatio(ratio).glowBorder(if (live) mode else Mode.IDLE, 16.dp, pad = 5.dp).clickable(enabled = s.displayId != null) { open() }) {
             if (s.displayId != null) ScreenThumb(s.ownerSessionId ?: "default", Modifier.fillMaxSize(), 16.dp)
@@ -233,7 +258,7 @@ private fun Stage(s: BackgroundOperation.State, mode: Mode, last: TaskLog.Task?,
             picture(Modifier.fillMaxWidth())
             Spacer(Modifier.height(14.dp))
             Row(verticalAlignment = Alignment.Bottom) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) { StageWords(s, mode, last, live, app, icon, off) }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) { StageWords(s, mode, last, live, app, icon, off, onDemand) }
                 Spacer(Modifier.width(8.dp))
                 StageActions(s, live, open, off, power)
             }
@@ -241,7 +266,7 @@ private fun Stage(s: BackgroundOperation.State, mode: Mode, last: TaskLog.Task?,
             picture(Modifier.width(112.dp))
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f).height(112.dp / ratio), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                StageWords(s, mode, last, live, app, icon, off)
+                StageWords(s, mode, last, live, app, icon, off, onDemand)
                 Spacer(Modifier.weight(1f))
                 StageActions(s, live, open, off, power)
             }
@@ -250,20 +275,33 @@ private fun Stage(s: BackgroundOperation.State, mode: Mode, last: TaskLog.Task?,
 }
 
 @Composable
-private fun StageWords(s: BackgroundOperation.State, mode: Mode, last: TaskLog.Task?, live: Boolean, app: String?, icon: androidx.compose.ui.graphics.ImageBitmap?, off: Boolean) {
+private fun StageWords(s: BackgroundOperation.State, mode: Mode, last: TaskLog.Card?, live: Boolean, app: String?, icon: androidx.compose.ui.graphics.ImageBitmap?, off: Boolean, onDemand: Boolean = false) {
     val c = MiuixTheme.colorScheme
+    val serviceAlive by HostService.alive.collectWhileVisible()
+    val statusLine = when {
+        live -> (app ?: tr(S.overview_screen)) + " · ${s.screenWidth}×${s.screenHeight}"
+        s.displayId != null && s.powerSaving -> tr(S.overview_background_screen_paused_power_saving)
+        off -> tr(S.overview_service_off)
+        onDemand && !serviceAlive -> tr(S.connect_on_demand)
+        else -> tr(S.overview_standby)
+    }
+    val mainLine = when {
+        live -> humanAction(LocalContext.current, s.action ?: Palette.word(mode))
+        off -> tr(S.overview_the_service_is_off_agents)
+        onDemand && !serviceAlive -> tr(S.overview_on_demand_ready_to_open)
+        else -> tr(S.overview_standby_created_when_an_agent)
+    }
     Row(verticalAlignment = Alignment.CenterVertically) {
         if (live && icon != null) { AppBadge(icon, 22.dp); Spacer(Modifier.width(8.dp)) }
-        Text(if (live) (app ?: tr("副屏", "Screen")) + " · ${s.screenWidth}×${s.screenHeight}" else tr("副屏在休息", "Screen resting"),
-            fontSize = 13.sp, color = c.onSurfaceVariantSummary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(statusLine, fontSize = 13.sp, color = c.onSurfaceVariantSummary, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
-    AnimatedContent(if (live) humanAction(LocalContext.current, s.action ?: Palette.word(mode)) else if (off) tr("服务关着，agent 连不上", "The service is off; agents cannot connect") else tr("agent 下次用时自动亮起", "Lights up when an agent next uses it"),
+    AnimatedContent(mainLine,
         transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(160)) }, label = "step") { t ->
         Text(t, fontSize = 18.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
     }
     val line = when {
-        live && last?.running == true -> tr("第 ${last.commands} 步 · 已用 ${took(last)}", "Step ${last.commands} · ${took(last)}")
-        last != null -> tr("上次：", "Last: ") + taskTitle(last, appOf(last.pkg).first) + " · " + taskOutcome(last).first
+        live && last?.running == true -> tr(S.overview_step, last.commands, taskDuration(last, 2_000L))
+        last != null -> tr(S.overview_last) + taskTitle(last, appOf(last.pkg).first) + " · " + taskOutcome(last).first
         else -> ""
     }
     if (line.isNotEmpty()) Text(line, fontSize = 12.sp, color = c.onSurfaceVariantSummary, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -277,22 +315,36 @@ private fun StageActions(s: BackgroundOperation.State, live: Boolean, open: () -
     var picking by remember { mutableStateOf(false) }
     if (picking) AppPickerDialog(onDismiss = { picking = false }) { a ->
         picking = false
-        host.say(tr("正在副屏打开 ${a.label}…", "Opening ${a.label} on the background screen…"))
+        host.say(tr(S.overview_opening_on_the_background_screen, a.label))
+        val appCtx = ctx.applicationContext
         Thread({
-            com.kilon.agentvscreen.core.ManualScreen.open(ctx.applicationContext, a.pkg)
-                .onSuccess { host.say(it); open() }.onFailure { host.say(it.message ?: tr("打开失败", "Could not open it")) }
+            com.kilon.agentvscreen.core.ManualScreen.open(appCtx, a.pkg)
+                .onSuccess { msg ->
+                    host.say(msg)
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        if (BackgroundOperation.state.value.displayId != null) Surface.openLive(appCtx)
+                    }
+                }
+                .onFailure { host.say(it.message ?: tr(S.overview_could_not_open_it)) }
         }, "vscreen-manual-open").apply { isDaemon = true }.start()
     }
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (off) { RoundAction(Icons.Filled.PowerSettingsNew, tr("打开服务", "Turn on"), c.primary) { power() }; return@Row }
+        val appCtx = ctx.applicationContext
+        if (off) { RoundAction(Icons.Filled.PowerSettingsNew, tr(S.overview_turn_on), c.primary) { power() }; return@Row }
         // 1.4.2: the user opens an app on the screen themselves (no agent needed) when nothing runs on it.
-        if (!live) RoundAction(Icons.Filled.Apps, tr("打开应用", "Open app"), c.primary) { picking = true }
-        RoundAction(Icons.Filled.PanTool, tr("接管", "Take over"), c.primary, enabled = live && !s.userStopped) {
+        if (!live) RoundAction(Icons.Filled.Apps, tr(S.overview_open_app), c.primary) { picking = true }
+        if (live) RoundAction(Icons.Filled.PanTool, tr(S.fullscreen_activity_take_over), c.primary, enabled = !s.userStopped) {
             s.ownerSessionId?.let { BackgroundOperation.beginTakeover(it) }; open()
         }
-        if (s.userStopped) RoundAction(Icons.Filled.PlayArrow, tr("允许继续", "Resume"), c.primary) { BackgroundOperation.userResume() }
-        else RoundAction(Icons.Filled.Stop, tr("停止", "Stop"), Palette.stopped, enabled = live) { BackgroundOperation.userStop() }
-        if (s.displayId != null && !live) RoundAction(Icons.Filled.Fullscreen, tr("看一眼", "Look"), c.primary) { open() }
+        if (s.userStopped) RoundAction(Icons.Filled.PlayArrow, tr(S.overview_resume_agent), c.primary) { BackgroundOperation.userResume() }
+        else if (live) RoundAction(Icons.Filled.Stop, tr(S.connect_stop), Palette.stopped) { BackgroundOperation.userStop() }
+        if (s.displayId != null && !live) RoundAction(Icons.Filled.Fullscreen, tr(S.overview_view), c.primary) { open() }
+        if (s.displayId != null) RoundAction(Icons.Filled.Close, tr(S.overview_release), c.onSurfaceVariantSummary) {
+            Thread({
+                ServiceControl.endRun(appCtx, "home release")
+                host.say(tr(S.overview_screen_released))
+            }, "vscreen-home-release").apply { isDaemon = true }.start()
+        }
     }
 }
 
@@ -304,21 +356,38 @@ private val PKG = Regex("\\b[a-z][a-z0-9_]*(\\.[a-z0-9_]+){2,}\\b")
 
 /** The line above the title, as a small pill with the state's colour (it used to float alone under the big title). */
 @Composable
-private fun StatusPill(text: String, mode: Mode, home: Home) {
+private fun StatusPill(text: String, mode: Mode, home: Home, folded: () -> Float = { 0f }) {
     val c = MiuixTheme.colorScheme
     val dot = when (home) { Home.ACTING -> Palette.of(mode); Home.BROKEN -> Palette.stopped; else -> c.onSurfaceVariantSummary.copy(alpha = 0.6f) }
-    Row(Modifier.padding(start = 20.dp).clip(RoundedCornerShape(50)).background(c.surfaceContainer).padding(horizontal = 12.dp, vertical = 6.dp),
+    // 2.0.1-beta2 (rainbow: scrolled down, the pill squeezed the folded title to "待…"): once the title folds into
+    // the bar, the pill steps down to its dot and the title gets the room.
+    val small by remember { androidx.compose.runtime.derivedStateOf { folded() > 0.5f } }
+    if (small) {
+        Box(Modifier.padding(start = Edge.text - Edge.slot + 12.dp).size(8.dp).clip(CircleShape).background(dot))
+        return
+    }
+    // 2.0.1-beta2 (rainbow: the pill sat indented from the big title): its edge is on the title's line (Edge).
+    Row(Modifier.padding(start = Edge.text - Edge.slot).clip(RoundedCornerShape(50)).background(c.surfaceContainer).padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
         Spacer(Modifier.width(8.dp))
-        Text(text, fontSize = 13.sp, color = c.onSurfaceVariantSummary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            text,
+            fontSize = 13.sp,
+            lineHeight = 15.sp,
+            color = c.onSurfaceVariantSummary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = androidx.compose.ui.text.TextStyle(
+                platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false),
+                lineHeightStyle = androidx.compose.ui.text.style.LineHeightStyle(
+                    alignment = androidx.compose.ui.text.style.LineHeightStyle.Alignment.Center,
+                    trim = androidx.compose.ui.text.style.LineHeightStyle.Trim.Both,
+                ),
+            ),
+        )
     }
 }
-
-/** Any agent ever reached this app: tasks, a call, a token used, a note remembered (survives updates; beta3 only looked at tasks). */
-private fun everConnected(): Boolean = TaskLog.everUsed() ||
-    com.kilon.agentvscreen.api.AgentLedger.snap.value.let { it.rememberedAt > 0 || it.lastLocalAt > 0 || it.lastRemoteAt > 0 } ||
-    com.kilon.agentvscreen.api.Tokens.list.value.any { it.lastUsedAt > 0 }
 
 /** A round button with its word under it; it shrinks a little under the finger. */
 @Composable
@@ -347,32 +416,43 @@ private fun FixCard(problems: List<Readiness.Item>, setupLeft: Boolean) {
     val host = LocalHost.current
     val first = problems.firstOrNull()
     val (title, body) = when {
-        app.liveProblem != null && first == null && !setupLeft -> tr("后台运行受限", "Background running is restricted") to app.liveProblem!!
+        app.liveProblem != null && first == null && !setupLeft -> tr(S.overview_background_running_is_restricted) to app.liveProblem!!
         first != null -> when (first.code) {
-            "no_accessibility" -> tr("无障碍服务被关掉了", "Accessibility was turned off")
-            "accessibility_cannot_see_display" -> tr("无障碍看不到副屏", "Accessibility cannot see the screen")
-            "no_privilege" -> tr("${com.kilon.agentvscreen.host.Privileged.name()} 尚未就绪", "${com.kilon.agentvscreen.host.Privileged.name()} is not ready")
-            "service_off" -> tr("服务关着", "The service is off")
-            "frozen_in_background" -> tr("系统冻结了后台", "The system froze the app")
-            else -> tr("有一项需要处理", "Something needs you")
+            "no_accessibility" -> tr(S.overview_accessibility_is_off)
+            "accessibility_cannot_see_display" -> tr(S.overview_accessibility_cannot_read_the_background)
+            "no_privilege" -> tr(S.overview_is_not_ready, com.kilon.agentvscreen.host.Privileged.name())
+            "service_off" -> tr(S.overview_the_service_is_off)
+            "frozen_in_background" -> tr(S.overview_background_running_frozen_by_the)
+            else -> tr(S.overview_something_needs_you)
         } to first.text
-        else -> tr("还差 ${app.left} 项配置", if (app.left == 1) "1 setup step left" else "${app.left} setup steps left") to tr("配好之后 agent 才能用副屏", "Agents can use the screen once it is set up")
+        else -> (if (app.left == 1) tr(S.overview_setup_step_left_one, app.left) else tr(S.overview_setup_steps_left, app.left)) to tr(S.overview_agents_can_use_the_background)
     }
     var busy by remember { mutableStateOf(false) }
     Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(20.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Box(Modifier.size(48.dp).clip(RoundedCornerShape(15.dp)).background(Palette.stopped.copy(alpha = 0.14f)), contentAlignment = Alignment.Center) {
-                Text("!", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Palette.stopped)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(title, modifier = Modifier.weight(1f), fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = Palette.stopped)
+                Help(title, body)
             }
-            Text(title, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
-            Text(body, fontSize = 14.sp, lineHeight = 21.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
             PrimaryButton(enabled = !busy, modifier = Modifier.fillMaxWidth(), onClick = {
                 when (first?.code) {
                     "no_accessibility", "accessibility_cannot_see_display" -> {
                         busy = true
                         Thread { val (ok, msg) = com.kilon.agentvscreen.host.Heal.accessibility(ctx, restart = first.code != "no_accessibility"); host.say(msg); if (ok) app.bump(); busy = false }.start()
                     }
-                    "frozen_in_background" -> { val (_, msg) = com.kilon.agentvscreen.host.Heal.power(ctx); host.say(msg); app.bump() }
+                    // 2.0.5: off the main thread (five shell calls), and the card clears once every exemption is in
+                    // effect. When they cannot all be granted, the vendor's own page is the user's part: open it.
+                    "frozen_in_background" -> {
+                        busy = true
+                        Thread {
+                            val (ok, msg) = com.kilon.agentvscreen.host.Heal.frozen(ctx)
+                            if (ok) host.say(msg) else {
+                                val opened = com.kilon.agentvscreen.host.Liveness.openBackgroundSettings(ctx)
+                                host.say(msg + "\n" + tr(S.overview_opened_allow_auto_start_start, opened))
+                            }
+                            app.bump(); busy = false
+                        }.start()
+                    }
                     "remote_down", "not_foreground_service" -> {
                         busy = true
                         Thread { val (ok, msg) = if (first.code == "remote_down") com.kilon.agentvscreen.host.Heal.remote(ctx) else com.kilon.agentvscreen.host.Heal.foreground(ctx)
@@ -381,37 +461,42 @@ private fun FixCard(problems: List<Readiness.Item>, setupLeft: Boolean) {
                     "service_off" -> { ServiceControl.turnOn(ctx, "home fix"); app.serviceOn = true; app.bump() }
                     null -> if (app.liveProblem != null && !setupLeft) {
                         val opened = com.kilon.agentvscreen.host.Liveness.openBackgroundSettings(ctx)
-                        host.say(tr("已打开“$opened”：允许自启动、关联启动和后台活动", "Opened \"$opened\": allow auto-start, start by other apps and background activity"))
+                        host.say(tr(S.overview_opened_allow_auto_start_start, opened))
                     } else nav.go(Route.Setup)
                     else -> nav.go(Route.Setup)
                 }
-            }) { Text(if (busy) tr("正在修复…", "Fixing…") else tr("修复", "Fix")) }
+            }) { Text(if (busy) tr(S.overview_fixing) else tr(S.overview_fix)) }
         }
     }
 }
 
-/** Before any agent ever connected: three steps, the current one lit; the stage takes over once one does. */
+/** Before any agent ever connected: four steps, the current one lit; the stage takes over once one does. */
 @Composable
 private fun FirstUse(setupLeft: Boolean) {
     val nav = LocalNav.current
     val c = MiuixTheme.colorScheme
     Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(20.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text(tr("把你的 agent 接上这台手机", "Connect your agent to this phone"), fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
-            Text(tr("接上之后，agent 在后台的副屏里操作应用，不占你正在用的屏幕。", "Once connected, the agent works in apps on a background screen, not on the one you are using."),
-                fontSize = 14.sp, lineHeight = 21.sp, color = c.onSurfaceVariantSummary)
+            Text(tr(S.overview_connect_an_agent_to_this), fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
             // 1.4.0-beta10 (rainbow: is there a guide for new users?): the steps follow what has really happened, read
             // from the phone: permissions, an agent connected (its first call), the agent saved the note (remembered).
             val agents by com.kilon.agentvscreen.api.AgentLedger.agents.collectAsState()
             val connected = agents.values.any { it.lastCallAt > 0 }
             val saved = agents.values.any { it.remembered }
             val steps = listOf(
-                tr("授权", "Permissions") to tr("Shizuku（或 Root）和无障碍：让它能在后台开一块副屏", "Shizuku (or root) and accessibility: so it can open a background screen"),
-                tr("接入一个 agent", "Connect an agent") to tr("起个名字，复制给它的话，发给它", "Name it, copy its message, send it"),
-                tr("它第一次连上", "Its first call") to tr("agent 照着那段话装好后会自己连上", "The agent sets itself up from the message and calls in"),
-                tr("它记下了说明", "It saved the note") to tr("以后的新对话里它也知道自己能用手机", "New conversations will know they can use the phone"),
+                tr(S.overview_permissions) to tr(S.overview_shizuku_or_root_and_accessibility),
+                tr(S.overview_connect_an_agent_2) to tr(S.overview_name_it_copy_the_setup),
+                tr(S.overview_first_connection) to tr(S.overview_once_the_agent_follows_the),
+                tr(S.connect_ability_note_saved) to tr(S.overview_new_conversations_will_know_they),
             )
-            val cur = when { setupLeft -> 0; !connected -> 1; !saved -> 3; else -> 4 }
+            val tokens by Tokens.list.collectAsState()
+            val cur = when {
+                setupLeft -> 0
+                !connected && tokens.none { it.id != Tokens.MAIN } -> 1
+                !connected -> 2
+                !saved -> 3
+                else -> 4
+            }
             steps.forEachIndexed { i, (t, sub) ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(28.dp).clip(CircleShape).background(when { i < cur -> Palette.takeover; i == cur -> c.primary; else -> c.surfaceContainerHigh }),
@@ -419,11 +504,14 @@ private fun FirstUse(setupLeft: Boolean) {
                         Text(if (i < cur) "✓" else "${i + 1}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = if (i <= cur) Color.White else c.onSurfaceVariantSummary)
                     }
                     Spacer(Modifier.width(12.dp))
-                    Column { Text(t, fontSize = 15.sp, fontWeight = FontWeight.SemiBold); Text(sub, fontSize = 13.sp, color = c.onSurfaceVariantSummary) }
+                    Column {
+                        Text(t, fontSize = 15.sp, fontWeight = if (i == cur) FontWeight.SemiBold else FontWeight.Normal)
+                        if (i == cur) Text(sub, fontSize = 13.sp, color = c.onSurfaceVariantSummary)
+                    }
                 }
             }
-            PrimaryButton(onClick = { nav.go(if (setupLeft) Route.Setup else Route.NewAgent) }, modifier = Modifier.fillMaxWidth()) {
-                Text(if (setupLeft) tr("去授权", "Grant permissions") else tr("接入新的 agent", "Connect a new agent"))
+            PrimaryButton(onClick = { nav.go(when (cur) { 0 -> Route.Setup; 1 -> Route.NewAgent; else -> Route.Connect }) }, modifier = Modifier.fillMaxWidth()) {
+                Text(tr(when (cur) { 0 -> S.overview_grant_permissions; 1 -> S.connect_connect_a_new_agent; else -> S.app_connect }))
             }
         }
     }
@@ -448,19 +536,19 @@ private fun NeedsGroup() {
     val s by BackgroundOperation.state.collectAsState()
     val refused by com.kilon.agentvscreen.host.Needs.waiting.collectAsState()
     var tick by remember { mutableIntStateOf(0) }
-    LaunchedEffect(refused.isNotEmpty()) { while (refused.isNotEmpty()) { delay(5_000); tick++ } }
+    ObserveUiUpdates(enabled = refused.isNotEmpty(), fallbackMs = 5_000L) { tick++ }
     val queue = remember(refused, s.ownerSessionId, tick) { com.kilon.agentvscreen.host.Needs.waitingNow(owner = s.ownerSessionId) }
     val n = strongPending.size + asks.size + (if (review != null) 1 else 0) + given.size + queue.size
     AnimatedVisibility(n > 0, enter = slideInVertically(tween(380)) { -it / 3 } + fadeIn(tween(300)) + expandVertically(tween(380)),
         exit = fadeOut(tween(220)) + shrinkVertically(tween(320))) {
         Column {
-            SmallTitle(tr("待处理 · $n", "Waiting for you · $n"))
+            SmallTitle(tr(S.overview_waiting_for_you, n))
             // 2.0.0-beta6 (6.1): strong confirmation never approves inline — tapping only opens StrongConfirmActivity.
             strongPending.firstOrNull()?.let { sc ->
                 NeedCard(
-                    tr("需要强确认：${sc.risk.title}", "Strong confirmation: ${sc.risk.title}"),
-                    tr("令牌「${sc.tokenName}」· ${com.kilon.agentvscreen.host.StrongConfirm.clientLabel(sc.client)} · ${sc.commandName}", "Token \"${sc.tokenName}\" · ${com.kilon.agentvscreen.host.StrongConfirm.clientLabel(sc.client)} · ${sc.commandName}"),
-                    tr("去确认", "Review"),
+                    tr(S.overview_strong_confirmation, sc.risk.title),
+                    tr(S.overview_token, sc.tokenName, com.kilon.agentvscreen.host.StrongConfirm.clientLabel(sc.client), sc.commandName),
+                    tr(S.overview_review),
                     { StrongConfirmActivity.open(ctx, sc.id) },
                 )
             }
@@ -470,33 +558,41 @@ private fun NeedsGroup() {
                 asks.firstOrNull()?.let { a -> Box(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) { HomeAskCard(a, asks.size) } }
             }
             review?.let { r ->
-                NeedCard(ReviewWords.title(r), ReviewWords.who(r), tr("去保存", "Review and save"), { ReviewWords.open(ctx) },
-                    if (sureDiscard) tr("确定丢弃？", "Discard for sure?") else tr("丢弃", "Discard")) { if (sureDiscard) ReviewWords.discard(ctx, r) else sureDiscard = true }
+                NeedCard(ReviewWords.title(r), ReviewWords.who(r), tr(S.asks_review_and_save), { ReviewWords.open(ctx) },
+                    if (sureDiscard) tr(S.asks_discard_for_sure) else tr(S.asks_discard)) { if (sureDiscard) ReviewWords.discard(ctx, r) else sureDiscard = true }
             }
-            given.forEach { g ->
+            FoldedRows(given, keep = 1) { g ->
                 val app = remember(g.pkg) { com.kilon.agentvscreen.core.VScreenOwnership.label(ctx, g.pkg) }
                 val who = com.kilon.agentvscreen.api.Agents.nameOfSession(g.session)
-                NeedCard(tr("$app 在你手上", "$app is with you"),
+                NeedCard(tr(S.overview_is_under_your_control, app),
                     when (g.why) {
-                        "user" -> tr("你在主屏打开了它；「$who」在等你交回，交回后从你离开的页面接着做", "You opened it on the main screen; \"$who\" waits for it and carries on from your page")
-                        else -> tr("「$who」交给你的；用完点交回，它从你离开的页面接着做", "\"$who\" handed it to you; hand it back when done and it carries on from your page")
+                        "user" -> tr(S.overview_you_opened_this_app_on, who)
+                        else -> tr(S.overview_handed_it_to_you_tap, who)
                     },
-                    tr("交回", "Hand back"), {
+                    tr(S.fullscreen_activity_hand_back_to_agent), {
                         Thread { val line = com.kilon.agentvscreen.core.VScreenOwnership.handBack(ctx.applicationContext, g.pkg, "app"); host.say(line) }.start()
                     },
-                    tr("打开", "Open")) {
+                    tr(S.overview_open)) {
                     ctx.packageManager.getLaunchIntentForPackage(g.pkg)?.let { MainDisplay.start(ctx, it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
                 }
             }
-            queue.forEach { w ->
+            FoldedRows(queue, keep = 1) { w ->
                 val who = com.kilon.agentvscreen.api.Agents.nameOfSession(w.session)
                 val owner = s.ownerSessionId ?: w.owner
                 val holder = com.kilon.agentvscreen.api.Agents.nameOfSession(owner)
                 val left = com.kilon.agentvscreen.api.Turns.leftMs(owner)
-                NeedCard(tr("「$who」也想用副屏", "\"$who\" wants the screen too"),
-                    tr("「$holder」正在用。", "\"$holder\" is using it. ") + (left?.let { tr("它安静 ${(it + 59_999) / 60_000} 分钟内就会让出，「$who」会自己再试。", "It gives way within ${(it + 59_999) / 60_000} min of quiet; \"$who\" retries by itself.") }
-                        ?: tr("它有命令正在执行，做完后会让出。", "It is running a command and gives way after.")),
-                    if (left != null) tr("让「$who」先用", "Let \"$who\" go first") else null, { Thread { com.kilon.agentvscreen.api.Turns.finish(owner) }.start() })
+                NeedCard(
+                    tr(S.overview_is_waiting_for_the_background, who),
+                    tr(S.overview_is_using_the_background_screen, holder) + (left?.let { tr(S.overview_it_gives_way_within_min, (it + 59_999) / 60_000, who) }
+                        ?: tr(S.overview_the_background_screen_is_released)),
+                    tr(S.overview_prioritize, who),
+                    {
+                        Thread({
+                            BackgroundOperation.releaseOwnerForHandover(owner)
+                            host.say(tr(S.overview_handed_screen_to, who))
+                        }, "vscreen-handover").apply { isDaemon = true }.start()
+                    },
+                )
             }
         }
     }
@@ -521,20 +617,29 @@ private fun NeedCard(title: String, sub: String, main: String?, onMain: () -> Un
 
 /** Bookings and watches still to come, as a row of small cards; nothing at all when there are none. */
 @Composable
-private fun NextUp(beat: Int, tick: Int) {
+private fun NextUp() {
     val ctx = LocalContext.current
     val nav = LocalNav.current
-    var books by remember { mutableStateOf(emptyList<Wake.Entry>()) }
-    LaunchedEffect(beat / 5, tick) { books = withContext(Dispatchers.IO) { runCatching { val now = System.currentTimeMillis(); Wake.list(ctx).filter { it.on && it.pending(now) != null } }.getOrDefault(emptyList()) } }
-    val watches = remember(beat, tick) { VScreenRules.list().filter { !it.stopped } }
-    if (books.isEmpty() && watches.isEmpty()) return
-    SmallTitle(tr("即将执行", "Coming up"))
-    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        books.forEach { e ->
-            val next = e.pending(System.currentTimeMillis())
-            NextCard(tr("预约", "Booked"), next?.let { ServiceControl.hhmm(it) } ?: "--:--", e.spec.describe()) { nav.go(Route.Schedules) }
+    var books by remember { mutableStateOf(emptyList<Pair<Wake.Card, Long>>()) }
+    ObserveUiUpdates(ctx, sources = listOf(Wake.revision)) {
+        val snapshot = withContext(Dispatchers.IO) {
+            runCatching {
+                val now = System.currentTimeMillis()
+                Wake.cards(ctx).mapNotNull { card -> card.editorEntry().pending(now)?.let { card to it } }
+            }.getOrNull()
         }
-        watches.forEach { l -> NextCard(tr("盯守", "Watching"), l.status, l.spec.name) { nav.tab(TAB_RECORDS) } }
+        if (snapshot != null) books = snapshot
+    }
+    val watches by remember {
+        VScreenRules.cards.map { cards -> cards.filter { !it.stopped } }.distinctUntilChanged()
+    }.collectWhileVisible(emptyList())
+    if (books.isEmpty() && watches.isEmpty()) return
+    SmallTitle(tr(S.overview_upcoming))
+    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        books.forEach { (entry, next) ->
+            NextCard(tr(S.overview_scheduled), ServiceControl.hhmm(next), entry.spec.describe()) { nav.go(Route.Schedules) }
+        }
+        watches.forEach { l -> NextCard(tr(S.overview_watching), l.status, l.spec.name) { nav.tab(TAB_RECORDS) } }
     }
 }
 
@@ -558,18 +663,20 @@ private fun NextCard(kind: String, big: String, what: String, onClick: () -> Uni
 private fun ShieldSheet(show: Boolean, close: () -> Unit) {
     val ctx = LocalContext.current
     val app = LocalApp.current
+    val nav = LocalNav.current
     val host = LocalHost.current
-    val st = remember(show, app.tick) { ServiceControl.now(ctx) }
-    val awake = remember(show, app.tick) { HostService.isAlive }
-    OverlayBottomSheet(show = show, title = tr("服务", "Service"), onDismissRequest = close) {
-        Column(Modifier.padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(ServiceControl.title(ctx) + (ServiceControl.sub(ctx)?.let { " · $it" } ?: ""), fontSize = 13.sp,
+    val st = remember(show, app.tick) { if (show) com.kilon.agentvscreen.host.ThermalGuard.sampleNow(); ServiceControl.now(ctx) }
+    val awake by HostService.alive.collectWhileVisible(HostService.isAlive)
+    OverlayBottomSheet(show = show, title = tr(S.overview_service), onDismissRequest = close) {
+        Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            val reason = if (com.kilon.agentvscreen.host.ThermalGuard.locked || awake) ServiceControl.sub(ctx) else null
+            Text(ServiceControl.title(ctx) + (reason?.let { " · $it" } ?: ""), fontSize = 13.sp,
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary, modifier = Modifier.padding(horizontal = 12.dp))
             fun pick(to: ServiceControl.State) {
                 if (to != ServiceControl.State.BLOCKED && com.kilon.agentvscreen.host.ThermalGuard.locked && !com.kilon.agentvscreen.host.ThermalGuard.resumeFromPowerSheet()) { host.say(com.kilon.agentvscreen.host.ThermalGuard.reason()); return }
                 // 1.3.0: a flip back within 1.5 s is ignored (each flip restarts the Tailscale node).
                 val now = android.os.SystemClock.elapsedRealtime()
-                if (now - lastFlip < 1_500L) { host.say(tr("稍等一下再切换", "Wait a moment before switching again")); return }
+                if (now - lastFlip < 1_500L) { host.say(tr(S.overview_please_wait_before_switching_again)); return }
                 lastFlip = now
                 when (to) {
                     ServiceControl.State.ON -> ServiceControl.turnOn(ctx, "sheet")
@@ -578,18 +685,30 @@ private fun ShieldSheet(show: Boolean, close: () -> Unit) {
                 }
                 app.serviceOn = com.kilon.agentvscreen.host.Prefs.serviceOn(ctx); app.bump(); close()
             }
-            ServiceChoice(Icons.Filled.PowerSettingsNew, tr("常驻", "Always on"),
-                tr("通知栏里一直有它，本机和其它设备的 agent 随时连得上", "Stays in the notification shade; agents here and on other devices reach it any time"),
+            ServiceChoice(Icons.Outlined.PowerSettingsNew, tr(S.overview_always_running),
+                tr(S.overview_keeps_running_with_a_persistent),
                 st == ServiceControl.State.ON) { pick(ServiceControl.State.ON) }
-            ServiceChoice(Icons.Filled.Bolt, tr("按需", "On demand"),
-                if (st == ServiceControl.State.HIDDEN && awake) tr("现在被 agent 叫醒了，点这里马上收起", "An agent woke it; tap to put it away now")
-                else tr("平时不在后台；本机 agent 或预约时间到了才叫醒，用完自己收起", "Not in the background; woken by an agent here or a booked time, then put away again"),
+            ServiceChoice(Icons.Outlined.Bolt, tr(S.connect_on_demand),
+                if (st == ServiceControl.State.HIDDEN && awake) tr(S.overview_started_by_an_agent_tap)
+                else tr(S.overview_not_running_normally_starts_when),
                 st == ServiceControl.State.HIDDEN) { pick(ServiceControl.State.HIDDEN) }
-            ServiceChoice(Icons.Filled.Block, tr("关闭", "Off"),
-                tr("全部停下，公网和远程也关，离开应用后不留后台；再打开时公网自动恢复", "Everything stops, public and remote access too, nothing stays in the background once you leave; public access comes back when you turn it on"),
+            ServiceChoice(Icons.Outlined.Block, tr(S.overview_off),
+                tr(S.overview_everything_stops_including_public_and),
                 st == ServiceControl.State.BLOCKED, danger = true) { pick(ServiceControl.State.BLOCKED) }
-            HostService.server?.lastError?.let { e -> Note(e, Palette.stopped, Modifier.padding(horizontal = 24.dp, vertical = 8.dp)) }
-            if (HostService.server?.lastError == null) HostService.server?.portNote?.let { n -> Note(n, MiuixTheme.colorScheme.onSurfaceVariantSummary, Modifier.padding(horizontal = 24.dp, vertical = 8.dp)) }
+            Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp), contentAlignment = Alignment.CenterEnd) {
+                LinkButton(compact = true, onClick = { close(); nav.go(Route.Lifecycle) }) {
+                    Text(tr(S.close_behavior_shield_link), fontSize = 13.sp)
+                }
+            }
+            val error = HostService.server?.lastError
+            (error ?: HostService.server?.portNote)?.let { raw ->
+                var expanded by remember(show, raw) { mutableStateOf(false) }
+                val tint = if (error != null) Palette.stopped else MiuixTheme.colorScheme.onSurfaceVariantSummary
+                LinkButton(onClick = { expanded = !expanded }) {
+                    Text(tr(if (expanded) S.connect_hide else if (error != null) S.overview_service_error else S.connect_details), color = tint)
+                }
+                if (expanded) Note(raw, tint, Modifier.padding(horizontal = 24.dp))
+            }
         }
     }
 }
@@ -602,10 +721,7 @@ private fun ServiceChoice(icon: ImageVector, title: String, sub: String, on: Boo
         .background(if (on) tint.copy(alpha = 0.12f) else c.surfaceContainer)
         .border(1.5.dp, if (on) tint else Color.Transparent, RoundedCornerShape(16.dp))
         .clickable(onClick = onClick).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(40.dp).clip(CircleShape).background(tint.copy(alpha = 0.14f)), contentAlignment = Alignment.Center) {
-            Icon(icon, null, tint = tint, modifier = Modifier.size(20.dp))
-        }
-        Spacer(Modifier.width(12.dp))
+        SettingsIconBadge(icon)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = if (on) tint else c.onSurface)
             Text(sub, fontSize = 12.5.sp, lineHeight = 17.sp, color = c.onSurfaceVariantSummary)

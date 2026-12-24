@@ -1,19 +1,42 @@
 package com.kilon.agentvscreen.ui
 
+import com.kilon.agentvscreen.core.Clock
+
+import com.kilon.agentvscreen.S
 import android.app.admin.DevicePolicyManager
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Alarm
+import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.LockClock
+import androidx.compose.material.icons.outlined.NetworkCheck
+import androidx.compose.material.icons.outlined.Password
+import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.material.icons.outlined.Public
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
+import top.yukonga.miuix.kmp.basic.BasicComponent
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -24,19 +47,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.kilon.agentvscreen.api.ApiConfig
+import com.kilon.agentvscreen.api.PublicOAuth
 import com.kilon.agentvscreen.api.Tokens
 import com.kilon.agentvscreen.host.PublicAccess
+import com.kilon.agentvscreen.host.PublicAccess.CheckId
 import com.kilon.agentvscreen.host.StrongConfirm
 import com.kilon.agentvscreen.host.Tailnet
 import com.kilon.agentvscreen.tr
@@ -54,13 +81,54 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  * 2.0.0-beta8 (A.3, B1, F.1, F.4, F.5): dedicated public MCP access page.
  *
  * - Unified header across checklist / running states (`resetScrollKey = enabled`).
- * - Prerequisite checklist checks all 5 items at once, gives a one-tap remediation button for each
+ * - Prerequisite checklist checks all items at once, gives a one-tap remediation button for each
  *   missing item (preferring Tailscale `QueryFeature` URL, falling back to Admin DNS/ACL + copyable
  *   `nodeAttrs` snippet), and auto-rechecks on `ON_RESUME` and while `ShouldWait` is true.
  * - Risk consent is persisted by version (`PublicAccess.RISK_CONSENT_VERSION`) so it is asked once.
- * - `PUBLIC_ENABLE` strong confirmation runs only at the last tap once all 5 checks pass.
+ * - `PUBLIC_ENABLE` strong confirmation runs only at the last tap once all checks pass.
  * - Running status distinguishes `starting`, `cert` ("正在申请 HTTPS 证书，首次约 30–60 秒"), `on`, and `error`.
+ * - User-initiated pairing-code claim (`PublicPairingCodeCard`) + optional strict pairing window mode.
  */
+/**
+ * 2.0.4: keep the service running while this page is on screen ([com.kilon.agentvscreen.host.UserHold]): on demand it
+ * is woken for the page, so status, self-tests and pairing work there without switching to always running.
+ */
+@Composable
+fun HoldServiceWhileShown(tag: String) {
+    val ctx = LocalContext.current.applicationContext
+    DisposableEffect(tag) {
+        com.kilon.agentvscreen.host.UserHold.acquire(ctx, tag)
+        onDispose { com.kilon.agentvscreen.host.UserHold.release(tag) }
+    }
+}
+
+/**
+ * 2.0.4: when public access is online ([com.kilon.agentvscreen.host.Reach]): any time when always running, with the
+ * service on demand. On demand it opens to the two ways to have it online more: always running, or a booked window.
+ */
+@Composable
+fun PublicOnlineTime() {
+    val ctx = LocalContext.current
+    val nav = LocalNav.current
+    val level by com.kilon.agentvscreen.host.ServiceControl.state.collectAsState()
+    var more by remember { mutableStateOf(false) }
+    Group {
+        if (level != com.kilon.agentvscreen.host.ServiceControl.State.HIDDEN) {
+            BasicComponent(title = tr(S.reach_online_time), startAction = { SettingsIconBadge(Icons.Outlined.Schedule) },
+                endActions = { Value(com.kilon.agentvscreen.host.Reach.onlineTime(level)) })
+            return@Group
+        }
+        ArrowPreference(title = tr(S.reach_online_time), startAction = { SettingsIconBadge(Icons.Outlined.Schedule) },
+            endActions = { Value(com.kilon.agentvscreen.host.Reach.onlineTime(level)) }, onClick = { more = !more })
+        if (more) {
+            ArrowPreference(title = tr(S.connect_switch_to_always_running), startAction = { SettingsIconBadge(Icons.Outlined.PowerSettingsNew) }, onClick = {
+                com.kilon.agentvscreen.host.ServiceControl.turnOn(ctx, "public online time"); more = false
+            })
+            ArrowPreference(title = tr(S.reach_book_window), startAction = { SettingsIconBadge(Icons.Outlined.Alarm) }, onClick = { nav.go(Route.Schedules) })
+        }
+    }
+}
+
 @Composable
 fun PublicAccessPage() {
     val ctx = LocalContext.current
@@ -79,46 +147,38 @@ fun PublicAccessPage() {
     val mcpUrl = remember(ts.dnsName, channel, cfCfg, ngCfg) { PublicAccess.mcpUrl() }
 
     MiuixPage(
-        title = tr("云端（公网 MCP）", "Cloud (Public MCP)"),
-        subtitle = tr("供云端 MCP 客户端连接 · ${channel.title}", "For cloud MCP clients · ${channel.title}"),
+        title = tr(S.connect_cloud_public_mcp_experimental),
         resetScrollKey = enabled,
     ) {
+        HoldServiceWhileShown("public")
         PublicChannelPicker()
-        if (enabled) Footnote(tr("切换通道会先关闭当前的公网接入；已授权的客户端需要用新地址重新配对。", "Switching channel turns the current public access off; authorized clients need to pair again with the new address."))
+        PublicOnlineTime()
+        if (enabled) Footnote(tr(S.public_access_switching_channel_turns_the_current))
         if (enabled) {
             PublicRunningSection(
                 ts = ts,
                 mcpUrl = mcpUrl,
                 onDisable = {
                     PublicAccess.disable(actx, "user")
-                    host.say(tr("已关闭公网接入", "Public access turned off"))
+                    host.say(tr(S.public_access_public_access_turned_off))
                 },
             )
             Footnote(
-                tr(
-                    "关闭公网接入不会撤销已授权的客户端；要彻底断开请在下方撤销全部公网客户端。",
-                    "Turning off public access does not revoke authorized clients; revoke them below if needed.",
-                ),
+                tr(S.public_access_turning_off_public_access_does),
             )
         } else {
             PublicChecklistSection(showEnableButton = true)
         }
 
-        Group(tr("已授权的公网客户端 · ${publicClients.size}", "Authorized public clients · ${publicClients.size}"), padded = true) {
-            if (publicClients.isEmpty()) {
-                Text(
-                    tr("还没有已授权的公网客户端。", "No authorized public clients yet."),
-                    fontSize = 13.sp,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        if (publicClients.isNotEmpty()) Group(tr(S.public_access_authorized_public_clients, publicClients.size), padded = true) {
+            publicClients.forEach { t ->
+                ArrowPreference(
+                    title = t.name,
+                    insideMargin = PaddingValues(vertical = 8.dp),
+                    startAction = { SettingsIconBadge(Icons.Outlined.SmartToy) },
+                    endActions = { Value(tr(if (t.scope == "operate") S.public_access_look_operate else S.public_access_look_only)) },
+                    onClick = { nav.go(Route.Agent(t.id)) },
                 )
-            } else {
-                publicClients.forEach { t ->
-                    ArrowPreference(
-                        title = t.name,
-                        summary = if (t.scope == "operate") tr("看和操作", "Look & operate") else tr("只看", "Look only"),
-                        onClick = { nav.go(Route.Agent(t.id)) },
-                    )
-                }
             }
             SoftButton(
                 onClick = {
@@ -127,15 +187,14 @@ fun PublicAccessPage() {
                     } else {
                         revokeConfirm = false
                         val n = PublicAccess.revokeAllPublicClients(actx)
-                        host.say(tr("已撤销 $n 个公网客户端", "Revoked $n public clients"))
+                        host.say(tr(S.public_access_revoked_public_clients, n))
                     }
                 },
-                enabled = publicClients.isNotEmpty(),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    if (revokeConfirm) tr("再点一次确认撤销全部公网客户端", "Tap again to revoke all public clients")
-                    else tr("撤销全部公网客户端", "Revoke all public clients"),
+                    if (revokeConfirm) tr(S.public_access_tap_again_to_revoke_all)
+                    else tr(S.public_access_revoke_all_public_clients),
                     color = MiuixTheme.colorScheme.error,
                 )
             }
@@ -149,26 +208,30 @@ fun PublicChannelPicker() {
     val actx = LocalContext.current.applicationContext
     val nav = LocalNav.current
     val channel by PublicAccess.channelFlow.collectAsState()
-    Group(tr("公网通道", "Public channel")) {
-        top.yukonga.miuix.kmp.preference.RadioButtonPreference(
+    Group(tr(S.public_access_public_channel)) {
+        SelectRow(
             title = PublicAccess.Channel.TAILSCALE.title,
-            summary = tr("无需域名；地址为 *.ts.net；需要官方 Tailscale 账号", "No domain needed; a *.ts.net address; needs an official Tailscale account"),
+            icon = Icons.Outlined.Hub,
+            summary = tr(S.public_access_no_domain_needed_a_ts),
             selected = channel == PublicAccess.Channel.TAILSCALE,
             onClick = { PublicAccess.setChannel(actx, PublicAccess.Channel.TAILSCALE) },
         )
-        top.yukonga.miuix.kmp.preference.RadioButtonPreference(
+        SelectRow(
             title = PublicAccess.Channel.CLOUDFLARE.title,
-            summary = tr("使用你自己的域名；需要 Cloudflare 账号；也适用于 Headscale", "Uses your own domain; needs a Cloudflare account; also works with Headscale"),
+            icon = Icons.Outlined.Cloud,
+            summary = tr(S.public_access_uses_your_own_domain_needs),
             selected = channel == PublicAccess.Channel.CLOUDFLARE,
             onClick = { PublicAccess.setChannel(actx, PublicAccess.Channel.CLOUDFLARE) },
         )
-        top.yukonga.miuix.kmp.preference.RadioButtonPreference(
+        SelectRow(
             title = PublicAccess.Channel.NGROK.title,
-            summary = tr("无需域名；免费账号送一个固定域名；需要 ngrok 账号；也适用于 Headscale", "No domain needed; free accounts get one static domain; needs an ngrok account; also works with Headscale"),
+            icon = Icons.Outlined.Public,
+            summary = tr(S.public_access_no_domain_needed_free_accounts),
             selected = channel == PublicAccess.Channel.NGROK,
             onClick = { PublicAccess.setChannel(actx, PublicAccess.Channel.NGROK) },
         )
-        ArrowPreference(title = tr("适合谁和常见问题", "Who it suits and common problems"), summary = tr("${channel.title}：开通步骤就在下面", "${channel.title}: the setup steps are right below"),
+        ArrowPreference(title = tr(S.public_guide_setup_guide), startAction = { SettingsIconBadge(Icons.Outlined.HelpOutline) },
+            endActions = { Value(channel.title) },
             onClick = { nav.go(Route.PublicGuide(channel.key)) })
     }
 }
@@ -197,12 +260,129 @@ fun WrappableCode(text: String, onCopy: () -> Unit) {
             )
         }
         IconButton(onClick = onCopy) {
-            Icon(MiuixIcons.Copy, tr("复制", "Copy"), tint = Color(0xFFE8E4F2))
+            Icon(MiuixIcons.Copy, tr(S.connect_copy), tint = Color(0xFFE8E4F2))
         }
     }
 }
 
-/** Running status card + wrappable MCP URL + Turn Off button, shared by [PublicAccessPage] and [NewAgentPage]. */
+/**
+ * User-initiated pairing-code entry card plus optional strict pairing window control.
+ * Shared by [PublicRunningSection] and Step 3 of [NewAgentPage].
+ */
+@Composable
+fun PublicPairingCodeCard() {
+    val ctx = LocalContext.current
+    val actx = ctx.applicationContext
+    val host = LocalHost.current
+    val strictWindow by PublicAccess.strictPairingWindowFlow.collectAsState()
+    val windowUntil by PublicAccess.pairingWindowUntilFlow.collectAsState()
+    val now = rememberNow(time = Clock::monoMs)
+    var codeInput by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    fun submit(raw: String) {
+        when (PublicOAuth.claimPairingByCode(actx, raw, openActivity = true)) {
+            is PublicOAuth.ClaimResult.Opened -> {
+                codeInput = ""
+                errorMsg = null
+            }
+            PublicOAuth.ClaimResult.InvalidFormat -> {
+                errorMsg = tr(S.public_access_pairing_code_must_be_8)
+            }
+            PublicOAuth.ClaimResult.NotFound -> {
+                errorMsg = tr(S.public_access_no_waiting_pairing_request_matches)
+            }
+            PublicOAuth.ClaimResult.Expired -> {
+                errorMsg = tr(S.public_access_this_pairing_request_expired_or)
+            }
+            PublicOAuth.ClaimResult.TooManyActive -> {
+                errorMsg = tr(S.public_access_too_many_pairing_requests_are)
+            }
+            PublicOAuth.ClaimResult.NoLockscreen -> {
+                errorMsg = tr(S.public_access_set_a_screen_lock_pin)
+            }
+        }
+    }
+
+    var byCode by remember { mutableStateOf(false) }
+    Group(tr(S.public_access_pairing), padded = true) {
+        // New clients pop up a confirmation card on their own; entering a code is only a fallback for a request that
+        // stayed queued because several cards were already open.
+        ArrowPreference(
+            title = tr(S.public_access_find_a_request_by_its),
+            insideMargin = PaddingValues(vertical = 8.dp),
+            startAction = { SettingsIconBadge(Icons.Outlined.Password) },
+            endActions = { Value(if (byCode) tr(S.connect_hide) else tr(S.connect_show)) },
+            onClick = { byCode = !byCode },
+        )
+        if (byCode) AvsField(
+            value = codeInput,
+            onValueChange = { codeInput = it; errorMsg = null },
+            placeholder = tr(S.public_access_8_character_code_e_g),
+        )
+        if (byCode) errorMsg?.let { err ->
+            Text(err, fontSize = 12.5.sp, lineHeight = 18.sp, color = MiuixTheme.colorScheme.error)
+        }
+        if (byCode) Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SoftButton(
+                onClick = {
+                    val clip = runCatching {
+                        ctx.getSystemService(android.content.ClipboardManager::class.java)
+                            ?.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()
+                    }.getOrNull()
+                    if (clip.isNullOrBlank()) {
+                        host.say(tr(S.public_access_clipboard_is_empty))
+                    } else {
+                        codeInput = clip.trim()
+                        errorMsg = null
+                    }
+                },
+            ) {
+                Text(tr(S.public_access_paste), color = MiuixTheme.colorScheme.primary)
+            }
+            PrimaryButton(
+                onClick = { submit(codeInput) },
+                enabled = codeInput.isNotBlank(),
+                modifier = Modifier.weight(1f),
+                color = MiuixTheme.colorScheme.primary,
+            ) {
+                Text(tr(S.public_access_verify_confirm), color = MiuixTheme.colorScheme.onPrimary)
+            }
+        }
+        SwitchRow(
+            title = tr(S.public_access_only_allow_new_pairings_during),
+            icon = Icons.Outlined.LockClock,
+            help = tr(S.public_access_authorized_clients_are_not_affected) + "\n" + tr(S.public_access_new_clients_can_initiate_pairing),
+            checked = strictWindow,
+            onChange = { PublicAccess.setStrictPairingWindow(actx, it) },
+        )
+        if (strictWindow) {
+            val leftMs = if (windowUntil == 0L) 0L else PublicAccess.pairingRemainingMs(now)
+            if (leftMs > 0L) {
+                val sec = (leftMs + 999L) / 1000L
+                val fmt = "%d:%02d".format(java.util.Locale.ROOT, sec / 60, sec % 60)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    StatusChip(fmt, Palette.takeover)
+                    LinkButton(onClick = { PublicAccess.closePairingWindow() }) {
+                        Text(tr(S.public_access_close_window_now), color = MiuixTheme.colorScheme.error)
+                    }
+                }
+            } else {
+                SoftButton(
+                    onClick = { PublicAccess.openPairingWindow() },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(tr(S.public_access_open_pairing_window_3_min), color = MiuixTheme.colorScheme.primary)
+                }
+            }
+        }
+    }
+}
+
+/** Running status card + wrappable MCP URL + pairing-code claim + Turn Off button, shared by [PublicAccessPage] and [NewAgentPage]. */
 @Composable
 fun PublicRunningSection(
     ts: Tailnet.Status,
@@ -216,49 +396,26 @@ fun PublicRunningSection(
     }
 
     val channel by PublicAccess.channelFlow.collectAsState()
-    Group(tr("运行状态", "Status")) {
+    Group(tr(S.public_access_status)) {
         val tunnel = channel.tunnel
         if (tunnel != null) TunnelRunning(tunnel, mcpUrl) else when (ts.funnel) {
             "on" -> {
-                InfoCard(
-                    Palette.takeover,
-                    tr("公网接入已开启", "Public access is on"),
-                    tr(
-                        "HTTPS 证书已就绪，云端 MCP 客户端可连接下方地址。24 小时无请求自动关闭，App 更新后恢复关闭。",
-                        "HTTPS certificate is ready. Cloud MCP clients can connect below. Auto-closes after 24 h idle and resets to off after app updates.",
-                    ),
-                )
-                if (mcpUrl != null) {
-                    WrappableCode(mcpUrl) { host.copy(tr("MCP 地址", "MCP URL"), mcpUrl) }
-                    Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                        PrimaryButton(
-                            onClick = { host.copy(tr("MCP 地址", "MCP URL"), mcpUrl) },
-                            modifier = Modifier.fillMaxWidth(),
-                            color = MiuixTheme.colorScheme.primary,
-                        ) {
-                            Text(tr("复制 MCP 地址", "Copy MCP URL"), color = MiuixTheme.colorScheme.onPrimary)
-                        }
-                    }
-                }
+                BasicComponent(title = tr(S.public_access_public_access_is_on), endActions = { Dot(Palette.takeover, 8.dp) })
+                if (mcpUrl != null) WrappableCode(mcpUrl) { host.copy(tr(S.public_access_mcp_url), mcpUrl) }
             }
             "cert" -> {
-                InfoCard(
-                    Palette.standby,
-                    tr("正在申请 HTTPS 证书", "Requesting HTTPS certificate"),
-                    tr(
-                        "正在申请 HTTPS 证书，首次约 30–60 秒。",
-                        "Requesting HTTPS certificate; first time takes ~30–60 seconds.",
-                    ) + (mcpUrl?.let { "\n$it" } ?: ""),
-                )
+                BasicComponent(title = tr(S.public_access_requesting_https_certificate),
+                    summary = tr(S.public_access_requesting_https_certificate_first_time), endActions = { Dot(Palette.standby, 8.dp) })
             }
             "error" -> {
                 val msg = PublicAccess.translateFunnelError(ts.funnelReason)
-                InfoCard(
-                    Palette.stopped,
-                    msg?.title ?: tr("Funnel 启动失败", "Funnel failed to start"),
-                    msg?.fix ?: ts.funnelReason.orEmpty(),
-                )
                 val raw = ts.funnelReason.orEmpty()
+                var details by remember(raw) { mutableStateOf(false) }
+                BasicComponent(title = msg?.title ?: tr(S.public_access_funnel_failed_to_start),
+                    summary = if (details) msg?.fix else null,
+                    endActions = { Value(tr(if (details) S.connect_hide else S.connect_details), Palette.stopped) },
+                    onClick = { details = !details })
+                if (details && raw.isNotBlank()) WrappableCode(raw) { host.copy(tr(S.connect_details), raw) }
                 val helpUrl = when {
                     raw.contains("HTTPS must be enabled") -> PublicAccess.ADMIN_DNS_URL
                     raw.contains("funnel") || raw.contains("443") -> PublicAccess.ADMIN_ACL_URL
@@ -267,30 +424,24 @@ fun PublicRunningSection(
                 if (helpUrl != null) {
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                         SoftButton(onClick = { openUrl(helpUrl) }, modifier = Modifier.fillMaxWidth()) {
-                            Text(tr("打开 Tailscale 管理页", "Open Tailscale Admin"), color = MiuixTheme.colorScheme.primary)
+                            Text(tr(S.public_access_open_tailscale_admin), color = MiuixTheme.colorScheme.primary)
                         }
                     }
                 }
             }
             else -> {
-                InfoCard(
-                    Palette.standby,
-                    tr("正在启动 Tailscale Funnel…", "Starting Tailscale Funnel…"),
-                    (mcpUrl?.let { "$it\n" } ?: "") + tr(
-                        "正在等待 Funnel 启动并申请 HTTPS 证书。",
-                        "Waiting for Funnel startup and HTTPS certificate.",
-                    ),
-                )
+                BasicComponent(title = tr(S.public_access_starting_tailscale_funnel), endActions = { Dot(Palette.standby, 8.dp) })
             }
         }
         if (onDisable != null) {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
                 SoftButton(onClick = onDisable, modifier = Modifier.fillMaxWidth()) {
-                    Text(tr("关闭公网接入", "Turn off public access"), color = MiuixTheme.colorScheme.error)
+                    Text(tr(S.public_access_turn_off_public_access), color = MiuixTheme.colorScheme.error)
                 }
             }
         }
     }
+    PublicPairingCodeCard()
 }
 
 /**
@@ -392,10 +543,39 @@ fun PublicChecklistSection(
         }
     }
 
-    PublicChannelSteps(channel, here = true)
-    Group(tr("开启前提清单", "Prerequisites")) {
-        checklist.items.forEach { item ->
-            ChecklistRow(
+    val (passed, pending) = checklist.items.partition { it.state == PublicAccess.CheckState.OK }
+    // HTTPS, Funnel and port checks all depend on login. Don't repeat a missing prerequisite three times.
+    val todo = pending.filter { item ->
+        when (item.id) {
+            CheckId.HTTPS_CERT, CheckId.FUNNEL_ACL, CheckId.FUNNEL_PORT_443 -> item.action != PublicAccess.CheckAction.NONE
+            else -> true
+        }
+    }
+    var showPassed by remember(channel) { mutableStateOf(false) }
+    Group {
+        Row(
+            Modifier.fillMaxWidth().clickable(enabled = passed.isNotEmpty()) { showPassed = !showPassed }
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SettingsIconBadge(Icons.Outlined.NetworkCheck)
+            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(tr(S.public_access_prerequisites), modifier = Modifier.weight(1f, fill = false),
+                    style = MiuixTheme.textStyles.body1, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                StatusChip("${passed.size}/${checklist.items.size}", if (checklist.allOk) Palette.takeover else Palette.standby)
+            }
+            IconButton(onClick = ::triggerRecheck, enabled = !checklist.checking) {
+                Icon(Icons.Outlined.Refresh, contentDescription = tr(S.public_access_recheck), modifier = Modifier.size(20.dp),
+                    tint = MiuixTheme.colorScheme.primary.copy(alpha = if (checklist.checking) 0.4f else 1f))
+            }
+            if (passed.isNotEmpty()) ChecklistArrow(showPassed)
+        }
+        val visible = if (showPassed) passed + todo else todo
+        for (item in visible) key(item.id) {
+            if (item.id == CheckId.CF_TOKEN || item.id == CheckId.CF_HOSTNAME ||
+                item.id == CheckId.NGROK_TOKEN || item.id == CheckId.NGROK_DOMAIN) {
+                PublicInput(item.id)
+            } else ChecklistRow(
                 item = item,
                 onAction = {
                     when (item.action) {
@@ -409,17 +589,9 @@ fun PublicChecklistSection(
                 onCopySnippet = { snippet -> host.copy("nodeAttrs", snippet) },
             )
         }
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-            SoftButton(onClick = { triggerRecheck() }, modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    if (checklist.checking) tr("正在检查…", "Checking…") else tr("重新检查", "Recheck"),
-                    color = MiuixTheme.colorScheme.primary,
-                )
-            }
-        }
     }
 
-    Group(tr("风险说明", "Risk warning"), padded = true) {
+    Group(tr(S.public_access_risk_warning), padded = true) {
         if (consentAccepted && !showRiskDetail) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -427,43 +599,25 @@ fun PublicChecklistSection(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    tr("✓ 已了解并同意公网风险说明", "✓ Public access risks acknowledged"),
+                    tr(S.public_access_public_access_risks_acknowledged),
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     color = Palette.takeover,
                 )
                 LinkButton(onClick = { showRiskDetail = true }) {
-                    Text(tr("查看", "View"))
+                    Text(tr(S.public_access_view))
                 }
             }
         } else {
             val warnings = listOf(
-                tr(
-                    "1. 开启后，你的手机会有一个任何人都能访问的公网地址。这个地址会出现在公开的证书日志里，可能被扫描到。没有你在手机上确认，谁也连不进来。",
-                    "1. Once enabled, your phone will have a public address reachable by anyone. This address appears in public certificate logs and may be scanned. Nobody can connect without your confirmation on the phone.",
-                ),
-                tr(
-                    "2. 你授权的云端客户端会保存访问凭证。如果那个服务被入侵，对方可以在凭证有效期内操作你的手机。不用时请关闭或撤销。",
-                    "2. Authorized cloud clients store access credentials. If that service is compromised, an attacker could operate your phone while those credentials remain valid. Turn off or revoke when not in use.",
-                ),
-                tr(
-                    "3. 屏幕上的文字可能是别人写给 agent 的恶意指令（比如网页、消息里的内容）。付款、发送、安装等操作仍会要求你在手机上确认。",
-                    "3. Text on the screen may contain malicious instructions written for the agent (such as content in web pages or messages). Payments, sending messages, installs, and similar actions will still require your confirmation on the phone.",
-                ),
-                tr(
-                    "4. 默认只给“查看”权限；“系统”权限永远不会开放到公网。",
-                    "4. Access defaults to \"look\" only; \"system\" scope is never exposed to the public internet.",
-                ),
+                tr(S.public_access_1_once_enabled_your_phone),
+                tr(S.public_access_2_authorized_cloud_clients_store),
+                tr(S.public_access_3_text_on_the_screen),
+                tr(S.public_access_4_pairing_defaults_to_easy),
             )
             val shown = when (channel) {
-                PublicAccess.Channel.CLOUDFLARE -> warnings + tr(
-                    "5. 走 Cloudflare 时，HTTPS 在 Cloudflare 的服务器上解开再转发到手机，Cloudflare 技术上看得到请求内容；隧道令牌只保存在本机，泄露后请在 Cloudflare 刷新。",
-                    "5. With Cloudflare, HTTPS is decrypted on Cloudflare's servers and forwarded to the phone, so Cloudflare can technically see requests; the tunnel token stays on this phone, refresh it in Cloudflare if it leaks.",
-                )
-                PublicAccess.Channel.NGROK -> warnings + tr(
-                    "5. 走 ngrok 时，HTTPS 在 ngrok 的服务器上解开再转发到手机，ngrok 技术上看得到请求内容；authtoken 只保存在本机，泄露后请在 ngrok 后台重置。",
-                    "5. With ngrok, HTTPS is decrypted on ngrok's servers and forwarded to the phone, so ngrok can technically see requests; the authtoken stays on this phone, reset it in the ngrok dashboard if it leaks.",
-                )
+                PublicAccess.Channel.CLOUDFLARE -> warnings + tr(S.public_access_5_with_cloudflare_https_is)
+                PublicAccess.Channel.NGROK -> warnings + tr(S.public_access_5_with_ngrok_https_is)
                 PublicAccess.Channel.TAILSCALE -> warnings
             }
             shown.forEach { w ->
@@ -484,7 +638,7 @@ fun PublicChecklistSection(
                         onClick = { PublicAccess.acceptRiskConsent(actx) },
                     )
                     Text(
-                        tr("我已了解以上风险（记住本次同意）", "I understand these risks (remember)"),
+                        tr(S.public_access_i_understand_these_risks_remember),
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                     )
@@ -492,7 +646,7 @@ fun PublicChecklistSection(
             } else {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     LinkButton(onClick = { showRiskDetail = false }) {
-                        Text(tr("收起", "Hide"))
+                        Text(tr(S.connect_hide))
                     }
                 }
             }
@@ -512,17 +666,17 @@ fun PublicChecklistSection(
                 modifier = Modifier.fillMaxWidth(),
                 color = MiuixTheme.colorScheme.primary,
             ) {
-                Text(tr("开启公网接入", "Turn on public access"), color = MiuixTheme.colorScheme.onPrimary)
-            }
-            if (!checklist.allOk) {
-                Text(
-                    tr("请先完成上方全部 ${checklist.items.size} 项前提条件，回到 App 会自动重查。", "Complete all ${checklist.items.size} items above first; returning to the app rechecks automatically."),
-                    fontSize = 12.5.sp,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                )
+                Text(tr(S.public_access_turn_on_public_access), color = MiuixTheme.colorScheme.onPrimary)
             }
         }
     }
+}
+
+@Composable
+private fun ChecklistArrow(expanded: Boolean) {
+    val angle by animateFloatAsState(if (expanded) 90f else 0f, tween(180), label = "checklistArrow")
+    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, modifier = Modifier.size(20.dp).rotate(angle),
+        tint = MiuixTheme.colorScheme.onSurfaceVariantActions)
 }
 
 @Composable
@@ -531,6 +685,7 @@ private fun ChecklistRow(
     onAction: () -> Unit,
     onCopySnippet: (String) -> Unit,
 ) {
+    var details by remember(item.state) { mutableStateOf(false) }
     val (glyph, glyphColor) = when (item.state) {
         PublicAccess.CheckState.OK -> "✓" to Palette.takeover
         PublicAccess.CheckState.FAIL -> "✗" to Palette.stopped
@@ -548,16 +703,11 @@ private fun ChecklistRow(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(glyph, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = glyphColor)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(item.title, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                if (item.detail.isNotBlank()) {
-                    Text(
-                        item.detail,
-                        fontSize = 12.5.sp,
-                        lineHeight = 18.sp,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    )
-                }
+            val hasDetails = item.detail.isNotBlank() || item.copySnippet != null
+            Row(Modifier.weight(1f).clickable(enabled = hasDetails) { details = !details }.padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(item.title, modifier = Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                if (hasDetails) ChecklistArrow(details)
             }
             if (item.action != PublicAccess.CheckAction.NONE && item.actionLabel.isNotBlank()) {
                 SoftButton(onClick = onAction) {
@@ -565,7 +715,8 @@ private fun ChecklistRow(
                 }
             }
         }
-        if (item.copySnippet != null) {
+        if (details && item.detail.isNotBlank()) Note(item.detail)
+        if (details && item.copySnippet != null) {
             if (!item.copyGuide.isNullOrBlank()) {
                 Text(
                     item.copyGuide,

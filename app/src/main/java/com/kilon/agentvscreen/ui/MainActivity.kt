@@ -1,9 +1,11 @@
 package com.kilon.agentvscreen.ui
 
+import com.kilon.agentvscreen.S
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -46,13 +48,17 @@ class MainActivity : ComponentActivity(), AppHost {
             "PUBLIC" -> Route.PublicAccess
             "SECURITY" -> Route.Security
             "FLOATING", "FLOATING_WINDOW" -> Route.FloatingWindow
+            "LIFECYCLE", "CLOSE_BEHAVIOR" -> Route.Lifecycle
             "TOKENS" -> Route.Tokens
+            "CONNECTION_STATUS" -> Route.ConnectionStatus
             "RULES", "PERMS" -> Route.Rules
             "SCHEDULE", "SCHEDULES" -> Route.Schedules
             "LESSONS" -> Route.Lessons
+            "KEPT", "KEPT_SHARE" -> Route.KeptShare
             "LOG" -> Route.Log
             "SETUP" -> Route.Setup
             "DIAG" -> Route.Diag
+            "FEEDBACK" -> Route.Feedback
             "HELP" -> Route.Help
             else -> null
         }
@@ -64,21 +70,44 @@ class MainActivity : ComponentActivity(), AppHost {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         if (MainDisplay.moved(this)) return
+        com.kilon.agentvscreen.host.CloseBehavior.load(this)
+        com.kilon.agentvscreen.host.CloseBehavior.applyExcludeFromRecents(this)
         val page = intent?.getStringExtra(EXTRA_PAGE)
-        setContent { AvsTheme { AppRoot(this, routeOf(page)?.takeIf { it != Route.Connect }, snack, tabOf(page)) } }
+        val pack = takePack(intent)
+        setContent { AvsTheme { AppRoot(this, if (pack) Route.KeptShare else routeOf(page)?.takeIf { it != Route.Connect }, snack, if (pack) 0 else tabOf(page)) } }
+    }
+
+    /**
+     * 2.0.2-beta2: another app shared (or opened) a file with us: read it now, while the grant holds, and let the
+     * import page show it. Returns whether this intent carried one.
+     */
+    private fun takePack(i: android.content.Intent?): Boolean {
+        val uri = when (i?.action) {
+            android.content.Intent.ACTION_SEND -> if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(android.content.Intent.EXTRA_STREAM, android.net.Uri::class.java)
+                else @Suppress("DEPRECATION") (i.getParcelableExtra(android.content.Intent.EXTRA_STREAM) as? android.net.Uri)
+            android.content.Intent.ACTION_VIEW -> i.data
+            else -> null
+        } ?: return false
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) { KeptShare.incoming.value = KeptShare.readUri(this@MainActivity, uri) ?: "" }
+        return true
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        com.kilon.agentvscreen.host.CloseBehavior.applyExcludeFromRecents(this)
+        if (takePack(intent)) { pageRequests.value = System.nanoTime() to "KEPT"; return }
         intent.getStringExtra(EXTRA_PAGE)?.let { pageRequests.value = System.nanoTime() to it }
     }
 
     override fun onResume() {
         super.onResume()
+        com.kilon.agentvscreen.host.CloseBehavior.applyExcludeFromRecents(this)
         // In front now, so a foreground service may start: repair a start the system refused in the background,
         // and retry a port that was taken.
         if (Prefs.serviceOn(this)) HostService.start(this)
+        // 2.0.1-beta1: on demand too: opening the app is how the user is told to fix "not running", so it must.
+        HostService.healServer(this, "app opened")
         com.kilon.agentvscreen.host.Updates.checkDaily(this)
         Overlay.refresh()
         // Shizuku's (or root's) answer can change while we are away: read it again.
@@ -87,11 +116,21 @@ class MainActivity : ComponentActivity(), AppHost {
 
     override fun say(text: String) { lifecycleScope.launch { snack.showSnackbar(text) } }
 
-    override fun copy(label: String, text: String) {
-        getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(label, text))
-        val flat = text.replace(Regex("\\s+"), " ").trim()
-        val preview = if (flat.length > 40) flat.take(40) + "…" else flat
-        say(tr("已复制：$label（$preview）", "Copied: $label ($preview)"))
+    override fun copy(label: String, text: String, sensitive: Boolean) {
+        val clip = ClipData.newPlainText(label, text)
+        if (sensitive) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean("android.content.extra.IS_SENSITIVE", true)
+            }
+        }
+        getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
+        if (sensitive) {
+            say(tr(S.main_activity_copied, label))
+        } else {
+            val flat = text.replace(Regex("\\s+"), " ").trim()
+            val preview = if (flat.length > 40) flat.take(40) + "…" else flat
+            say(tr(S.main_activity_copied_2, label, preview))
+        }
     }
 
     override fun recreateForLanguage() = recreate()
@@ -100,10 +139,10 @@ class MainActivity : ComponentActivity(), AppHost {
     override fun grantShizuku() {
         fun inManager() {
             ShizukuManager.openShizukuApp(this)
-            say(tr("Shizuku 没有弹出授权框：在 Shizuku 的“授权应用”里打开 Agent-VScreen，再回来", "Shizuku showed no dialog: turn Agent-VScreen on under \"Authorized apps\" in Shizuku, then come back"))
+            say(tr(S.main_activity_shizuku_showed_no_dialog_turn))
         }
         when (ShizukuManager.requestPermission()) {
-            ShizukuBackend.Ask.ALREADY -> say(tr("Shizuku 已授权", "Shizuku is authorized"))
+            ShizukuBackend.Ask.ALREADY -> say(tr(S.main_activity_shizuku_is_authorized))
             ShizukuBackend.Ask.NO_BINDER -> { ShizukuManager.openShizukuApp(this); say(ShizukuManager.missingBinderHint()) }
             ShizukuBackend.Ask.DENIED_ON_RECORD, ShizukuBackend.Ask.FAILED -> inManager()
             // A dialog should show. A denial (the user's Deny or Shizuku's "adb permission limited") gets both
@@ -125,17 +164,35 @@ class MainActivity : ComponentActivity(), AppHost {
         }
     }
 
-    override fun diagnostics(items: List<Setup.Item>): String {
-        val s = BackgroundOperation.state.value
-        return buildString {
-            appendLine("Agent-VScreen ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}) · ${Build.MANUFACTURER} ${Build.MODEL}")
-            appendLine("服务：${if (HostService.isAlive) "运行中" else "已停止"} · 127.0.0.1:${ApiConfig.port} · ${HostService.server?.lastError ?: "无错误"}")
-            appendLine("后台：${com.kilon.agentvscreen.host.Liveness.json()}")
-            appendLine("连接：${s.connection}${s.connectionError?.let { "（$it）" } ?: ""} · 副屏 ${s.displayId ?: "无"} ${s.screenWidth}x${s.screenHeight} · 会话 ${s.ownerSessionId ?: "-"} · ${Palette.word(modeOf(s))}")
-            items.forEach { appendLine("${if (it.ok) "✓" else "✗"} ${it.label}：${it.detail}") }
-            appendLine("无障碍自动恢复：${A11yHeal.lastResult ?: "-"}")
-            appendLine()
-            append(com.kilon.agentvscreen.cmd.Diag.text(this@MainActivity))
+    override fun diagnostics(
+        items: List<Setup.Item>,
+        request: com.kilon.agentvscreen.host.DiagRequest,
+    ): com.kilon.agentvscreen.host.DiagReport {
+        val L = com.kilon.agentvscreen.host.Liveness
+        val core = com.kilon.agentvscreen.cmd.Diag.report(this@MainActivity, request)
+        val appSections = buildList {
+            // 2.0.4: the setup list in full for the copy; the summary names only what is missing.
+            add(com.kilon.agentvscreen.host.DiagSection("setup", "setup",
+                full = items.joinToString("\n") { "${if (it.ok) "✓" else "✗"} ${it.key}: ${it.detail}" } + "\naccessibility self-heal: ${A11yHeal.lastResult ?: "-"}",
+                brief = items.filter { !it.ok }.joinToString("\n") { "✗ ${it.key}: ${it.detail}" }.ifEmpty { "all ${items.size} ok" }))
+            if (request.includes(setOf(com.kilon.agentvscreen.host.FeedbackTopic.CONNECT))) {
+                add(com.kilon.agentvscreen.host.Readiness.connectionDiagnostic(this@MainActivity))
+            }
+            // Recognition has a separate passive snapshot. Don't recover or reset OCR via the liveness summary.
+            val liveTopics = setOf(
+                com.kilon.agentvscreen.host.FeedbackTopic.POWER, com.kilon.agentvscreen.host.FeedbackTopic.CONNECT,
+                com.kilon.agentvscreen.host.FeedbackTopic.CRASH, com.kilon.agentvscreen.host.FeedbackTopic.OTHER,
+            )
+            if (request.includes(liveTopics)) add(com.kilon.agentvscreen.host.DiagSection(
+                "liveness", "background", full = L.json(includeOcr = false).toString(),
+                brief = L.brief(includeOcr = false), topics = liveTopics,
+            ))
         }
+        // Keep the single canonical `head` + `auto-triage` + `crash` at the very top, then app-layer setup/liveness,
+        // then remaining core diagnostic sections (eliminating the old duplicated version/device header).
+        val leadingKeys = setOf("head", "triage", "crash")
+        val leading = core.sections.filter { it.key in leadingKeys }
+        val trailing = core.sections.filter { it.key !in leadingKeys }
+        return com.kilon.agentvscreen.host.DiagReport(leading + appSections + trailing)
     }
 }

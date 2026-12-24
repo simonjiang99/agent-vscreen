@@ -1,10 +1,13 @@
 package com.kilon.agentvscreen.api
 
+import com.kilon.agentvscreen.S
 import android.content.Context
 import android.graphics.BitmapFactory
 import com.kilon.agentvscreen.cmd.NativeOffloadResult
 import com.kilon.agentvscreen.cmd.ShotStore
 import com.kilon.agentvscreen.tr
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 
 /**
@@ -31,8 +34,12 @@ object ImagePolicy {
      *  (look's --detail, within LookBudget), so they go as they are; only pictures that come by themselves are compacted. */
     fun asked(res: NativeOffloadResult): Boolean = res.data?.has("picture_changed") != true
 
+    /** Reference pictures explicitly cited in a reply (e.g. a lesson storyboard) are never dropped or compacted. */
+    fun isReference(name: String): Boolean = name.startsWith("vscreen_lesson_")
+
     /** The name to send for picture [name] of [res]. */
-    fun sendName(ctx: Context, res: NativeOffloadResult, name: String): String = if (asked(res)) name else compact(ctx, name)
+    fun sendName(ctx: Context, res: NativeOffloadResult, name: String): String =
+        if (asked(res) || isReference(name)) name else compact(ctx, name)
 
     /**
      * Pictures of [res] to put into the model context. A picture that comes by itself is left out only when the report
@@ -41,11 +48,14 @@ object ImagePolicy {
      * strip of touches). The last reply then carried this same picture, or one of an unchanged screen, so "same as your
      * last picture" is true. beta2 compared a hash of the whole frame instead: a carousel or a clock flipped it, so an
      * unchanged screen still sent its picture. A failed stretch and act with no steps always get theirs.
+     * Explicit reference sheets (`vscreen_lesson_*.jpg`) are always kept separately from automatic screen shots.
      */
     fun pick(res: NativeOffloadResult, shots: List<String>): List<String> {
         if (shots.isEmpty()) return emptyList()
         val d = res.data
         if (d == null || asked(res)) return shots.take(MAX_ASKED)
+        val refs = shots.filter(::isReference).distinct()
+        val auto = shots.filterNot(::isReference)
         val loud = d.optJSONArray("loud")
         val loudNeedsPic = loud != null && (0 until loud.length()).any {
             val r = loud.optString(it)
@@ -53,11 +63,12 @@ object ImagePolicy {
         }
         val must = res.exitCode != 0 || (d.optJSONArray("steps")?.length() ?: 0) == 0 || loudNeedsPic
         val new = d.optBoolean("picture_changed", true) || d.optJSONObject("screen")?.optBoolean("image_has_strip") == true
-        return if (must || new) shots.take(MAX) else emptyList()
+        val autoPicked = if (must || new) auto.take(MAX) else emptyList()
+        return (autoPicked + refs).distinct().take(MAX_ASKED)
     }
 
     /** The line that stands where a left-out picture was. */
-    fun leftOut(): String = tr("[没附图：画面和你上一张收到的图内容一样；要再看用 look]", "[no picture attached: the screen shows the same as the last picture you got; look shows it again]")
+    fun leftOut(): String = tr(S.image_policy_no_picture_attached_the_screen)
 
     /** The compact copy of picture [name] (written beside it when it was saved; made here only for an older picture). */
     fun compact(ctx: Context, name: String): String {
@@ -73,4 +84,23 @@ object ImagePolicy {
             if (out.length() >= src.length()) { out.delete(); name } else cname
         }.getOrDefault(name)
     }
+}
+
+
+/** Project full screenshot references while copying JSON so transport formatting cannot mutate a replayed result. */
+internal fun projectShotRefs(data: JSONObject, toWire: (String) -> Any): JSONObject {
+    fun project(value: Any): Any = when (value) {
+        is JSONObject -> JSONObject().also { out ->
+            for (key in value.keys()) out.put(key, project(value.get(key)))
+        }
+        is JSONArray -> JSONArray().also { out ->
+            for (i in 0 until value.length()) out.put(project(value.opt(i) ?: JSONObject.NULL))
+        }
+        is String -> {
+            val name = value.removePrefix(ShotStore.REF)
+            if (name != value && ShotStore.NAME.matches(name)) toWire(name) else value
+        }
+        else -> value
+    }
+    return project(data) as JSONObject
 }

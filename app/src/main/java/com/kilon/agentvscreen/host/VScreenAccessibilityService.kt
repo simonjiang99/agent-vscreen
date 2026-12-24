@@ -1,5 +1,7 @@
 package com.kilon.agentvscreen.host
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import android.accessibilityservice.AccessibilityService
 import android.os.Build
 import android.os.Bundle
@@ -22,6 +24,9 @@ class VScreenAccessibilityService : AccessibilityService() {
     )
 
     companion object {
+        private val connection = MutableStateFlow(false)
+        internal val connected = connection.asStateFlow()
+
         @Volatile private var instance: VScreenAccessibilityService? = null
         fun getInstance(): VScreenAccessibilityService? = instance
 
@@ -45,7 +50,7 @@ class VScreenAccessibilityService : AccessibilityService() {
 
         internal fun recordToast(pkg: String, text: String, epochMs: Long = System.currentTimeMillis(), monoMs: Long = android.os.SystemClock.elapsedRealtime()) {
             val cleanPkg = pkg.trim()
-            val cleanText = text.trim()
+            val cleanText = com.kilon.agentvscreen.cmd.ScreenText.clean(text, maxLen = 200)
             if (cleanPkg.isEmpty() || cleanText.isEmpty()) return
             synchronized(toastLock) {
                 val dup = toastRing.lastOrNull()?.let { last ->
@@ -96,9 +101,9 @@ class VScreenAccessibilityService : AccessibilityService() {
         }
     }
 
-    override fun onServiceConnected() { instance = this; AppLogger.info("A11y", "connected"); com.kilon.agentvscreen.ui.Overlay.rehost() }
-    override fun onUnbind(intent: android.content.Intent?): Boolean { instance = null; A11yHeal.onLost(applicationContext); com.kilon.agentvscreen.ui.Overlay.rehost(); return super.onUnbind(intent) }
-    override fun onDestroy() { instance = null; super.onDestroy() }
+    override fun onServiceConnected() { instance = this; connection.value = true; AppLogger.info("A11y", "connected"); com.kilon.agentvscreen.ui.Overlay.rehost() }
+    override fun onUnbind(intent: android.content.Intent?): Boolean { instance = null; connection.value = false; A11yHeal.onLost(applicationContext); com.kilon.agentvscreen.ui.Overlay.rehost(); return super.onUnbind(intent) }
+    override fun onDestroy() { instance = null; connection.value = false; super.onDestroy() }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val e = event ?: return
         val id = runCatching { displayOf?.invoke(e) as? Int }.getOrNull() ?: -1
@@ -110,7 +115,10 @@ class VScreenAccessibilityService : AccessibilityService() {
                 val cls = e.className?.toString().orEmpty()
                 if (cls == "android.widget.Toast") {
                     val pkg = e.packageName?.toString().orEmpty()
-                    val joined = e.text.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }.joinToString(" ")
+                    val joined = com.kilon.agentvscreen.cmd.ScreenText.clean(
+                        e.text.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }.joinToString(" "),
+                        maxLen = 200,
+                    )
                     if (pkg.isNotEmpty() && joined.isNotEmpty()) {
                         recordToast(pkg, joined, System.currentTimeMillis(), now)
                         AppLogger.info("A11yToast", "pkg=$pkg text=${joined.take(120)}")
@@ -147,5 +155,24 @@ class VScreenAccessibilityService : AccessibilityService() {
         if (!verifyNodeForAction(node, "ACTION_SET_TEXT")) return false
         val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
         return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    /** 2.0.2-beta2: select the first [length] characters of [node] (all of it), so what is typed or pasted next replaces it. */
+    fun selectInNode(node: AccessibilityNodeInfo, length: Int): Boolean {
+        if (!verifyNodeForAction(node, "ACTION_SET_SELECTION")) return false
+        val args = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, length)
+        }
+        return node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)
+    }
+
+    /**
+     * 2.0.2-beta2: the field's own paste (the app reads the clipboard itself). Needs no key event, so it also works
+     * while the system keeps key and touch input from the screen (phone screen off).
+     */
+    fun pasteIntoNode(node: AccessibilityNodeInfo): Boolean {
+        if (!verifyNodeForAction(node, "ACTION_PASTE")) return false
+        return node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
     }
 }

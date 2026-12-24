@@ -1,5 +1,6 @@
 package com.kilon.agentvscreen.host
 
+import com.kilon.agentvscreen.S
 import android.content.Context
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -56,7 +57,7 @@ object WaitingPill {
         if (n == 0 || AppFront.visible) hide() else show(c, n)
     }
 
-    private fun text(n: Int) = tr("Agent 在等你处理 · $n 项  ›", "An agent is waiting for you · $n  ›")
+    private fun text(n: Int) = tr(S.waiting_pill_items_need_you, n)
 
     private fun show(c: Context, n: Int) {
         view?.let { if (shownCount != n) { it.text = text(n); shownCount = n }; return }
@@ -73,7 +74,7 @@ object WaitingPill {
             elevation = dp(6f)
             contentDescription = text
             setOnClickListener {
-                runCatching { Needs.open(c, Needs.Page.HOME, 9).send() }
+                openDirect(c)
                 hide()
             }
         }
@@ -90,6 +91,22 @@ object WaitingPill {
         runCatching { w.addView(tv, lp) }
             .onSuccess { view = tv; wm = w; shownCount = n; AppLogger.info("WaitingPill", "shown ($n waiting)") }
             .onFailure { AppLogger.warning("WaitingPill", "addView: ${it.message}") }
+    }
+
+    private fun openDirect(c: Context) {
+        val scs = StrongConfirm.pending.value
+        val asks = UserAsk.open.value.filter { it.live }
+        when {
+            scs.size == 1 && asks.isEmpty() -> {
+                com.kilon.agentvscreen.ui.StrongConfirmActivity.open(c, scs.first().id)
+            }
+            scs.isEmpty() && asks.size == 1 -> {
+                val ask = asks.first()
+                if (ask.kind == UserAsk.Kind.TEACH) com.kilon.agentvscreen.cmd.Teach.beginFor(ask)
+                com.kilon.agentvscreen.ui.MainDisplay.start(c, UserAsk.answerIntent(c, ask.id))
+            }
+            else -> runCatching { Needs.open(c, Needs.Page.HOME, 9).send() }
+        }
     }
 
     private fun hide() {

@@ -1,5 +1,8 @@
 package com.kilon.agentvscreen.cmd
 
+import com.kilon.agentvscreen.core.Clock
+import com.kilon.agentvscreen.S
+import com.kilon.agentvscreen.tr
 import android.content.Context
 import android.graphics.Bitmap
 import java.io.File
@@ -19,6 +22,7 @@ data class NativeOffloadResult(val exitCode: Int, val output: String, val code: 
                                val data: org.json.JSONObject? = null, val softFail: Boolean = false,
                                /** 2.0.0-beta5 (5.6): callback run right after the HTTP/MCP reply is flushed (e.g. --hold freeze). */
                                val afterSend: (() -> Unit)? = null) {
+    internal var runReceipt: RunBook.Run? = null
     val codeOrDefault: String get() = code ?: when (exitCode) { 0 -> "OK"; 2 -> "INVALID_ARGS"; else -> "OPERATION_FAILED" }
 }
 
@@ -42,15 +46,49 @@ class Call(val session: String, val tokenId: String = "main", val tokenName: Str
         TAILNET("tailnet"),
         PUBLIC("public"),
     }
-    /** Set when the caller went away or cancelled the task: the command stops before its next step. */
-    @Volatile var cancelled = false
+    private val ownCancellation = RunBook.Cancellation()
+    /** The alias's execution shares its run's signal; nothing can reset a requested cancellation. */
+    var cancelled: Boolean
+        get() = ownCancellation.isRequested || runReceipt?.cancellation?.isRequested == true
+        set(value) { if (value) { ownCancellation.request(); runReceipt?.cancellation?.request() } }
+    @Volatile internal var runReceipt: RunBook.Run? = null
+        set(value) {
+            field = value
+            if (ownCancellation.isRequested) value?.cancellation?.request()
+        }
+    internal var runOwner: String = tokenId
+    /** Only invoked on the dispatch thread. The worker receives a detached recheck, not the request. */
+    internal var captureAsyncAuthority: (() -> (() -> Boolean))? = null
+
+    internal fun taskCaller(sid: String, receipt: RunBook.Run, task: String): Call {
+        val authority = captureAsyncAuthority?.invoke()
+        return Call(sid, tokenId, tokenName, scopes.toSet(), peer, requestId, lang, trustUntil, via, source, srcAddr)
+            .also { child ->
+                child.taskId = task
+                child.runOwner = runOwner
+                child.runReceipt = receipt
+                child.epoch = epoch
+                child.trustMonoUntil = trustMonoUntil
+                if (cancelled) child.cancelled = true
+                child.deferredCheck = {
+                    when {
+                        child.cancelled -> "CANCELLED"
+                        child.epoch != com.kilon.agentvscreen.core.Control.epoch -> "CONTROL_CHANGED"
+                        authority?.invoke() == false -> "BAD_TOKEN"
+                        else -> null
+                    }
+                }
+            }
+    }
+    internal var deferredCheck: (() -> String?)? = null
     /**
      * 1.4.2-beta6: the control epoch the call arrived in ([com.kilon.agentvscreen.core.Control]). Once the user takes
      * over, stops, or hands back after it arrived, nothing it planned may change the screen any more.
      */
     @Volatile var epoch: Long = com.kilon.agentvscreen.core.Control.epoch
     /** 1.3: when the phone received the call (wall clock), to tell phone-side time from time outside the phone. */
-    val receivedAt: Long = System.currentTimeMillis()
+    val receivedAt: Long = Clock.wallMs()
+    internal val receivedMonoAt: Long = Clock.monoMs()
     /** 1.3: set when this call runs as a task (--async): nobody is holding a connection open for it. */
     @Volatile var taskId: String? = null
     /** Told each finished step while a long command runs (MCP progress, task status). */
@@ -58,7 +96,10 @@ class Call(val session: String, val tokenId: String = "main", val tokenName: Str
     /** Steps reported so far (task status shows the last one). */
     @Volatile var lastProgress: String? = null
     fun report(line: String) { lastProgress = line; runCatching { progress?.invoke(line) } }
-    val trusted: Boolean get() = trustUntil > System.currentTimeMillis()
+    /** Trust was read from an epoch-valued token: anchor the remaining range once for this command. */
+    internal var trustMonoUntil: Long? = (trustUntil - receivedAt).takeIf { it in 1L..24 * 60 * 60_000L }
+        ?.let { receivedMonoAt + it }
+    val trusted: Boolean get() = trustMonoUntil?.let { Clock.monoMs() < it } == true
 
     companion object {
         private val tl = ThreadLocal<Call?>()
@@ -70,23 +111,53 @@ class Call(val session: String, val tokenId: String = "main", val tokenName: Str
     }
 }
 
-/** A line of the notes block: [code] from [Codes] (null = plain information) and its text. */
-class Note(val code: String?, val text: String) {
-    fun line(): String = if (code == null) text else com.kilon.agentvscreen.tr("$code：$text", "$code: $text")
-    fun json(): org.json.JSONObject = org.json.JSONObject().put("code", code ?: org.json.JSONObject.NULL).put("text", text)
-        .also { if (code != null) it.put("next", Codes.next(code)) }
+/**
+ * A line of the notes block: [code] from [Codes] (null = plain information), human-readable [text],
+ * strictly platform-authored [systemText] (never containing untrusted third-party screen excerpts),
+ * and cleaned [screenExcerpts] when screen content is referenced.
+ */
+class Note(
+    val code: String?,
+    val text: String,
+    val screenExcerpts: List<String> = emptyList(),
+    val systemText: String = text,
+) {
+    fun line(): String = if (code == null) text else tr(S.connect_name_value, code, text)
+    /** Text-reply form: keeps system explanation outside and untrusted screen excerpts inside `<screen-data>`. */
+    fun fencedLine(): String {
+        if (screenExcerpts.isEmpty()) return line()
+        val head = if (code == null) systemText else tr(S.connect_name_value, code, systemText)
+        val fenced = ScreenText.fence(screenExcerpts.map { ScreenText.clean(it, maxLen = 120) }.filter { it.isNotEmpty() })
+        return if (fenced.isEmpty()) head else head + "\n" + fenced.joinToString("\n")
+    }
+    fun json(): org.json.JSONObject = org.json.JSONObject()
+        .put("code", code ?: org.json.JSONObject.NULL)
+        .put("text", text)
+        .put("system_text", systemText)
+        .also {
+            if (code != null) it.put("next", Codes.next(code))
+            if (screenExcerpts.isNotEmpty()) {
+                it.put("screen_excerpts", org.json.JSONArray(screenExcerpts.map { ex -> ScreenText.clean(ex, maxLen = 120) }))
+            }
+        }
 }
 
 /** The notes of one reply, in order, without repeats. */
 class Notes {
     val list = ArrayList<Note>()
     operator fun plusAssign(text: String) { if (list.none { it.code == null && it.text == text }) list += Note(null, text) }
-    fun add(code: String, text: String) { if (list.none { it.code == code && it.text == text }) list += Note(code, text) }
+    fun add(code: String, text: String, screenExcerpts: List<String> = emptyList(), systemText: String = text) {
+        if (list.none { it.code == code && it.text == text }) list += Note(code, text, screenExcerpts, systemText)
+    }
+    fun add(note: Note) {
+        if (list.none { it.code == note.code && it.text == note.text }) list += note
+    }
     fun addAll(o: Notes) { o.list.forEach { n -> if (list.none { it.code == n.code && it.text == n.text }) list += n } }
     val isEmpty: Boolean get() = list.isEmpty()
     /** The code that decides the reply's outcome: the first coded note that is not mere information. */
-    fun firstBlocking(): String? = list.firstOrNull { it.code != null && Codes.of(it.code)?.next != Codes.Next.NONE && it.code !in INFO }?.code
-    companion object { val INFO = setOf("NO_CHANGE", "SNAP_BACK", "MAIN_SCREEN_CHANGED", "KEEP_LIMIT", "OCR_DOWN", "HOLD_UNSUPPORTED", "HOLD_REFUSED", "RULE_OFF") }
+    fun firstBlocking(): String? = list.firstOrNull { it.code == "CANCELLED" ||
+        (it.code != null && Codes.of(it.code)?.next != Codes.Next.NONE && it.code !in INFO) }?.code
+    companion object { val INFO = setOf("NO_CHANGE", "SNAP_BACK", "MAIN_SCREEN_CHANGED", "KEEP_LIMIT", "OCR_DOWN", "HOLD_UNSUPPORTED", "HOLD_REFUSED", "RULE_OFF", "NOT_AT_START") }
 }
 
 /**
@@ -101,6 +172,8 @@ class StepOut(val n: String, val step: String, var status: String, var text: Str
     var waitMet: Boolean? = null
     var waitMs: Long? = null
     var point: Pair<Int, Int>? = null
+    /** A tap in the caller's steps (including blocks), not a long press or saved prelude. */
+    internal var isAgentTap = false
     /** false = the picture did not visibly change after this action. */
     var changed: Boolean? = null
     /** 2.0.0-beta3 (3.2): true when a `type` step confirmed its text landed in the input box. */
@@ -120,9 +193,14 @@ class StepOut(val n: String, val step: String, var status: String, var text: Str
     var imgAgeMs: Long? = null
     /** 2.0.0-beta16 (Item 8): concise label for `task recap` on control-flow containers; empty string omits duplicate closing entries. */
     var recapLabel: String? = null
+    /** Input delivery channel when non-default (e.g. `a11y` or `wake`). */
+    var via: String? = null
+    /** Sanitized non-password input-box readback (sanitized through ScreenText before it reaches a reply). */
+    var readback: String? = null
     fun json(): org.json.JSONObject = org.json.JSONObject().put("n", n).put("step", step).put("status", status)
         .also { o ->
             fact?.let { o.put("fact", it) }; code?.let { o.put("code", it) }
+            via?.let { o.put("via", it) }
             waitedFor?.let { o.put("waited_for", it).put("met", waitMet == true).put("waited_ms", waitMs ?: 0) }
             point?.let { o.put("x", it.first).put("y", it.second) }
             changed?.let { o.put("changed", it) }
@@ -174,7 +252,11 @@ object ShotStore {
         val cut = System.currentTimeMillis()
         Thread({
             try { Thread.sleep(graceMs) } catch (e: InterruptedException) { return@Thread }
-            runCatching { dir(ctx).listFiles()?.filter { it.name.startsWith("vscreen_") && it.lastModified() <= cut }?.forEach { it.delete() } }
+            runCatching {
+                dir(ctx).listFiles()
+                    ?.filter { it.name.startsWith("vscreen_") && !it.name.startsWith("vscreen_lesson_") && it.lastModified() <= cut }
+                    ?.forEach { it.delete() }
+            }
         }, "vscreen-shots-clear").apply { isDaemon = true }.start()
     }
 

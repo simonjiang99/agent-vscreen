@@ -1,5 +1,7 @@
 package com.kilon.agentvscreen.core
 
+import com.kilon.agentvscreen.S
+import com.kilon.agentvscreen.trPair
 import com.kilon.agentvscreen.tr
 
 import android.graphics.Bitmap
@@ -67,11 +69,37 @@ internal object VScreenOcr {
         val fallback: String? = null,
     )
 
-    private val recognizer by lazy {
+    /** Made on first use, closed by [releaseMlIfIdle] when long unused (issue #124); only touched holding [mlSlot]. */
+    @Volatile private var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
+    @Volatile private var mlLastUse = 0L
+
+    private fun mlReader(): com.google.mlkit.vision.text.TextRecognizer = recognizer ?: run {
         // 1.4.0-beta2: beta1 on a phone failed inside getClient (its component lookup returned null). Initialise ML Kit
         // here with the app context, which is a no-op when its provider already did it.
         BackgroundOperation.appContextOrNull()?.let { runCatching { com.google.mlkit.common.MlKit.initialize(it) } }
-        TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+        TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()).also {
+            recognizer = it
+            mlLastUse = android.os.SystemClock.elapsedRealtime()
+            ModelIdle.used()
+        }
+    }
+
+    /** Since when ML Kit's recognizer is unused; null when not made. A reading in progress counts as use now. */
+    fun mlIdleSince(): Long? = if (recognizer == null) null
+        else if (mlSlot.availablePermits() == 0) android.os.SystemClock.elapsedRealtime() else mlLastUse
+
+    /** Close ML Kit's recognizer when no reading is running. True when closed. */
+    fun releaseMlIfIdle(): Boolean {
+        if (!mlSlot.tryAcquire()) return false
+        try {
+            val r = recognizer ?: return false
+            recognizer = null
+            runCatching { r.close() }
+        } finally {
+            mlSlot.release()
+        }
+        AppLogger.info(TAG, "released the ML Kit reader")
+        return true
     }
     @Volatile private var cache: Result? = null
 
@@ -88,12 +116,12 @@ internal object VScreenOcr {
         val task: com.google.android.gms.tasks.Task<Text>
         try {
             own = frame.copy(Bitmap.Config.ARGB_8888, false) ?: throw IllegalStateException("ML Kit: could not copy the frame")
-            task = try { recognizer.process(InputImage.fromBitmap(own, 0)) } catch (t: Throwable) { own.recycle(); throw t }
+            task = try { mlReader().process(InputImage.fromBitmap(own, 0)) } catch (t: Throwable) { own.recycle(); throw t }
         } catch (t: Throwable) {
             mlSlot.release()
             throw t
         }
-        task.addOnCompleteListener({ it.run() }) { own.recycle(); mlSlot.release() }
+        task.addOnCompleteListener({ it.run() }) { own.recycle(); mlLastUse = android.os.SystemClock.elapsedRealtime(); mlSlot.release() }
         return Tasks.await(task, timeoutS, TimeUnit.SECONDS)
     }
     /** The fast engine's last failure, cleared by its next success: lets a reused or skipped reading still say OCR is down. */
@@ -108,24 +136,23 @@ internal object VScreenOcr {
         if (err == THERMAL_LIMIT || (err == null && com.kilon.agentvscreen.host.ThermalGuard.ocrPaused)) return thermalLine()
         BackgroundOperation.appContextOrNull()?.let { recoverIfNeeded(it) }
         if (mlkitCrashed && paddleCrashed) {
-            return tr("文字识别不可用：PP-OCRv6 与 ML Kit 在自检时均崩溃，本版本已禁用。下面的元素只来自无障碍，画面上的字可能没列出来，以截图为准；vscreen diag 可重新自检，并告诉用户",
-                "Text recognition is unavailable: both PP-OCRv6 and ML Kit crashed during self-test and are disabled for this version. The elements below come from accessibility only and words on the picture may be missing; trust the screenshot, run vscreen diag to retry self-test, and tell the user")
+            return tr(S.vscreen_ocr_text_recognition_is_unavailable_both)
         }
         val e = err ?: fastError ?: return null
-        val acc = if (paddleCrashed) tr("自检时进程崩溃，本版本已禁用", "crashed during self-test, disabled for this version") else VScreenPaddleOcr.loadError()
-        val mlNote = if (mlkitCrashed) tr("ML Kit 自检时进程崩溃，本版本已禁用", "ML Kit crashed during self-test, disabled for this version") else tr("ML Kit 也失败（${e.take(140)}）", "ML Kit failed too (${e.take(140)})")
-        return tr("文字识别不可用：" + (acc?.let { "PP-OCRv6 不可用（${it.take(140)}）；" } ?: "") + "$mlNote。下面的元素只来自无障碍，画面上的字可能没列出来，以截图为准；vscreen diag 看详情，并告诉用户",
+        val acc = if (paddleCrashed) tr(S.vscreen_ocr_crashed_during_self_test_disabled) else VScreenPaddleOcr.loadError()
+        val mlNote = if (mlkitCrashed) tr(S.vscreen_ocr_ml_kit_crashed_during_self) else tr(S.vscreen_ocr_ml_kit_failed_too, e.take(140))
+        return trPair("文字识别不可用：" + (acc?.let { "PP-OCRv6 不可用（${it.take(140)}）；" } ?: "") + "$mlNote。下面的元素只来自无障碍，画面上的字可能没列出来，以截图为准；vscreen diag 看详情，并告诉用户",
             "Text recognition is unavailable: " + (acc?.let { "PP-OCRv6 unavailable (${it.take(140)}); " } ?: "") + "$mlNote. The elements below come from accessibility only and words on the picture may be missing; trust the screenshot, see vscreen diag, and tell the user")
     }
     @Volatile private var accurateCache: Result? = null
 
     const val THERMAL_LIMIT = "THERMAL_LIMIT"
-    fun thermalLine(): String = tr(
-        "手机发热，为降温暂停了文字识别：下面的元素只来自无障碍，画面上的字可能没列出来，以截图为准。不是故障，手机凉下来后自动恢复；少发命令、别让用户以为坏了",
-        "The phone is hot, so text recognition is paused to cool it down: the elements below come from accessibility only and words on the picture may be missing; trust the screenshot. Not a fault: it comes back by itself when the phone cools; send fewer commands meanwhile")
+    fun thermalLine(): String = tr(S.vscreen_ocr_the_phone_is_hot_so)
 
-    private fun reusable(c: Result?, displayId: Int, frame: Bitmap, version: Long): Boolean {
-        if (c == null || c.displayId != displayId || c.error != null) return false
+    private fun reusable(c: Result?, displayId: Int, frame: Bitmap, version: Long, exactFrame: Boolean): Boolean {
+        // Neither a coarse signature nor a (display ID, version) reused after recreation is
+        // identity proof. Field reads are isolated from the shared perception cache.
+        if (exactFrame || c == null || c.displayId != displayId || c.error != null) return false
         if (c.frameVersion == version) return true
         // A new frame number with the same picture (cursor blink, redraw) reuses the result.
         val sig = ScreenSig.of(frame) ?: return false
@@ -153,8 +180,10 @@ internal object VScreenOcr {
     private const val KEY_RUNNING = "running"
     private const val KEY_MLKIT_STATUS = "mlkit_status"
     private const val KEY_MLKIT_LINE = "mlkit_line"
+    private const val KEY_MLKIT_AT = "mlkit_reported_at"
     private const val KEY_PADDLE_STATUS = "paddle_status"
     private const val KEY_PADDLE_LINE = "paddle_line"
+    private const val KEY_PADDLE_AT = "paddle_reported_at"
     const val ENGINE_MLKIT = "mlkit"
     const val ENGINE_PADDLE = "paddle"
 
@@ -330,6 +359,27 @@ internal object VScreenOcr {
         return true
     }
 
+    /** Read only: reports must not run an engine, clear a crash mark or try to recover an interrupted test. */
+    fun cachedSelfTestReport(ctx: android.content.Context): String {
+        val prefs = selfTestPrefs(ctx).all
+        val version = versionCodeProvider()
+        if (prefs[KEY_VER] != version) return "cached build $version: no result"
+        fun line(key: String, atKey: String): String? {
+            val result = prefs[key] as? String ?: return null
+            val at = (prefs[atKey] as? Long)?.takeIf { it > 0L }
+            return "$result [${at?.let { java.time.Instant.ofEpochMilli(it).toString() } ?: "test time unknown"}]"
+        }
+        val lines = listOfNotNull(line(KEY_PADDLE_LINE, KEY_PADDLE_AT), line(KEY_MLKIT_LINE, KEY_MLKIT_AT))
+        val state = when {
+            selfTestActive -> "running"
+            prefs[KEY_RUNNING] is String -> "previous run interrupted"
+            lines.size == 2 -> "saved"
+            lines.size == 1 -> "partial"
+            else -> "no result"
+        }
+        return (listOf("cached build $version: $state") + lines).joinToString("\n")
+    }
+
     fun selfTest(ctx: android.content.Context): String {
         val app = ctx.applicationContext
         synchronized(selfTestLock) { selfTestActive = true }
@@ -365,14 +415,16 @@ internal object VScreenOcr {
             synchronized(selfTestLock) { selfTestState = "running"; selfTestEngine = ENGINE_MLKIT }
             p.edit().putInt(KEY_VER, ver).putString(KEY_RUNNING, "$ENGINE_MLKIT@$ver").commit()
             val (status, line) = mlkitSelfTestRunner(ctx)
-            p.edit().remove(KEY_RUNNING).putString(KEY_MLKIT_STATUS, status).putString(KEY_MLKIT_LINE, line).commit()
+            p.edit().remove(KEY_RUNNING).putString(KEY_MLKIT_STATUS, status).putString(KEY_MLKIT_LINE, line)
+                .putLong(KEY_MLKIT_AT, System.currentTimeMillis()).commit()
         }
 
         if (manual || p.getString(KEY_PADDLE_STATUS, null) == null) {
             synchronized(selfTestLock) { selfTestState = "running"; selfTestEngine = ENGINE_PADDLE }
             p.edit().putInt(KEY_VER, ver).putString(KEY_RUNNING, "$ENGINE_PADDLE@$ver").commit()
             val (status, line) = paddleSelfTestRunner(ctx)
-            p.edit().remove(KEY_RUNNING).putString(KEY_PADDLE_STATUS, status).putString(KEY_PADDLE_LINE, line).commit()
+            p.edit().remove(KEY_RUNNING).putString(KEY_PADDLE_STATUS, status).putString(KEY_PADDLE_LINE, line)
+                .putLong(KEY_PADDLE_AT, System.currentTimeMillis()).commit()
         }
 
         val report = synchronized(selfTestLock) {
@@ -416,29 +468,20 @@ internal object VScreenOcr {
         val ctx = BackgroundOperation.appContextOrNull()
         if (ctx != null) recoverIfNeeded(ctx)
         val base = when {
-            mlkitCrashed && paddleCrashed -> tr(
-                "OCR 不可用（PP-OCRv6 与 ML Kit 在自检时均崩溃，本版本已禁用；运行 diag 或升级应用后重试）",
-                "OCR unavailable (both PP-OCRv6 and ML Kit crashed in self-test and are disabled for this version; run diag or update the app to retry)"
-            )
+            mlkitCrashed && paddleCrashed -> tr(S.vscreen_ocr_ocr_unavailable_both_pp_ocrv6)
             mlkitCrashed -> {
                 val accOk = ctx != null && VScreenPaddleOcr.available(ctx)
-                if (accOk) tr(
-                    "${VScreenPaddleOcr.ENGINE}（ML Kit 自检崩溃，本版本已禁用，由 PP-OCRv6 接手全部识别）",
-                    "${VScreenPaddleOcr.ENGINE} (ML Kit crashed in self-test and is disabled for this version; PP-OCRv6 handles all recognition)"
-                ) else tr(
+                if (accOk) tr(S.vscreen_ocr_ml_kit_crashed_in_self, VScreenPaddleOcr.ENGINE) else trPair(
                     "OCR 不可用（ML Kit 自检崩溃已在本版本禁用" + (VScreenPaddleOcr.loadError()?.let { "；PP-OCRv6 加载失败：$it" } ?: "；PP-OCRv6 不可用") + "）",
                     "OCR unavailable (ML Kit crashed in self-test and is disabled for this version" + (VScreenPaddleOcr.loadError()?.let { "; PP-OCRv6 failed to load: $it" } ?: "; PP-OCRv6 unavailable") + ")"
                 )
             }
-            paddleCrashed -> ENGINE + tr(
-                "（PP-OCRv6 自检崩溃，本版本已禁用，由 ML Kit 接手）",
-                " (PP-OCRv6 crashed in self-test and is disabled for this version; ML Kit took over)"
-            )
-            accurateEnabled() -> tr("${VScreenPaddleOcr.ENGINE}；滚动等快速路径用 $ENGINE；后台感知（state 的 now.words）也用精确引擎", "${VScreenPaddleOcr.ENGINE}; fast paths such as scrolling use $ENGINE; background perception (now.words in state) uses the accurate engine too") +
-                (if (accurateMs > 0L) tr("（约 ${accurateMs}ms/次，慢时降低频率）", " (about ${accurateMs}ms each, less often when slow)") else "")
-            else -> ENGINE + (VScreenPaddleOcr.loadError()?.let { tr("（PP-OCRv6 加载失败：$it）", " (PP-OCRv6 failed to load: $it)") } ?: "")
+            paddleCrashed -> ENGINE + tr(S.vscreen_ocr_pp_ocrv6_crashed_in_self)
+            accurateEnabled() -> tr(S.vscreen_ocr_fast_paths_such_as_scrolling, VScreenPaddleOcr.ENGINE, ENGINE) +
+                (if (accurateMs > 0L) tr(S.vscreen_ocr_about_ms_each_less_often, accurateMs) else "")
+            else -> ENGINE + (VScreenPaddleOcr.loadError()?.let { tr(S.vscreen_ocr_pp_ocrv6_failed_to_load, it) } ?: "")
         }
-        return base + (selfTestReport?.takeIf { "FAILED" in it || "WRONG" in it || "CRASHED" in it }?.let { tr("；自检：", "; self-test: ") + it.replace("\n", "; ") } ?: "")
+        return base + (selfTestReport?.takeIf { "FAILED" in it || "WRONG" in it || "CRASHED" in it }?.let { tr(S.vscreen_ocr_self_test) + it.replace("\n", "; ") } ?: "")
     }
 
     /**
@@ -448,23 +491,23 @@ internal object VScreenOcr {
      * fall back to ML Kit and say so in [Result.fallback]. When one engine crashed during self-test,
      * it is not loaded in this versionCode and the other engine takes over.
      */
-    fun recognize(displayId: Int, frame: Bitmap, version: Long, accurate: Boolean = false): Result {
+    fun recognize(displayId: Int, frame: Bitmap, version: Long, accurate: Boolean = false, exactFrame: Boolean = false): Result {
         if (com.kilon.agentvscreen.host.ThermalGuard.ocrPaused) return Result(emptyList(), displayId, version, 0L, THERMAL_LIMIT)
         val ctx = BackgroundOperation.appContextOrNull()
         if (ctx != null) recoverIfNeeded(ctx)
         if (mlkitCrashed && paddleCrashed) {
-            val msg = tr("OCR 不可用：PP-OCRv6 与 ML Kit 在自检时均崩溃，本版本已禁用", "OCR unavailable: both PP-OCRv6 and ML Kit crashed in self-test and are disabled for this version")
+            val msg = tr(S.vscreen_ocr_ocr_unavailable_both_pp_ocrv6_2)
             fastError = msg
             return Result(emptyList(), displayId, version, 0L, msg)
         }
         val ac = accurateCache
-        if (accurate && reusable(ac, displayId, frame, version)) return ac!!
+        if (accurate && reusable(ac, displayId, frame, version, exactFrame)) return ac!!
         var fallback: String? = null
         // While warm (`limited` && !`ocrPaused`), skip heavy ONNX PP-OCRv6 and use fast ML Kit instead so on-demand OCR stays available.
         val throttleHeavy = com.kilon.agentvscreen.host.ThermalGuard.limited && !mlkitCrashed
         val wantPaddle = !paddleCrashed && !throttleHeavy && (accurateEnabled() && accurate || (mlkitCrashed && ctx != null && VScreenPaddleOcr.available(ctx)))
         if (wantPaddle && ctx != null) {
-            if (reusable(ac, displayId, frame, version)) return ac!!
+            if (reusable(ac, displayId, frame, version, exactFrame)) return ac!!
             // 2.0.0-beta12 (test: 19 "PP-OCRv6 busy … switched to ML Kit" in one round): a reading already running is
             // almost always the background watcher reading this same picture. Wait for it as long as a reading takes
             // on this phone now (a hot phone took ~7 s, more than the old fixed 3 s), then share its result when the
@@ -473,7 +516,7 @@ internal object VScreenOcr {
                 val budget = shareWaitMs(accurateMs, VScreenPaddleOcr.busyMs())
                 if (VScreenPaddleOcr.awaitIdle(budget)) {
                     val shared = accurateCache
-                    if (reusable(shared, displayId, frame, version)) return shared!!
+                    if (reusable(shared, displayId, frame, version, exactFrame)) return shared!!
                 }
             }
             val t0 = SystemClock.elapsedRealtime()
@@ -483,23 +526,23 @@ internal object VScreenOcr {
                 accurateMs = if (accurateMs == 0L) took else (accurateMs * 3 + took) / 4
                 fastError = null
                 return Result(items, displayId, version, took, null, ScreenSig.of(frame),
-                    engine = VScreenPaddleOcr.ENGINE).also { accurateCache = it }
+                    engine = VScreenPaddleOcr.ENGINE).also { if (!exactFrame) accurateCache = it }
             } catch (t: Throwable) {
                 if (mlkitCrashed) {
-                    val msg = tr("PP-OCRv6 失败（${t.javaClass.simpleName}: ${t.message}），且 ML Kit 已因自检崩溃禁用", "PP-OCRv6 failed (${t.javaClass.simpleName}: ${t.message}), and ML Kit is disabled after self-test crash")
+                    val msg = tr(S.vscreen_ocr_pp_ocrv6_failed_and_ml, t.javaClass.simpleName, t.message)
                     AppLogger.warning(TAG, msg)
                     fastError = msg
                     return Result(emptyList(), displayId, version, SystemClock.elapsedRealtime() - t0, msg)
                 }
-                fallback = tr("PP-OCRv6 失败（${t.javaClass.simpleName}: ${t.message}），已改用 ML Kit", "PP-OCRv6 failed (${t.javaClass.simpleName}: ${t.message}), switched to ML Kit")
+                fallback = tr(S.vscreen_ocr_pp_ocrv6_failed_switched_to, t.javaClass.simpleName, t.message)
                 AppLogger.warning(TAG, fallback)
             }
         } else if (mlkitCrashed) {
-            val msg = tr("OCR 不可用：ML Kit 已因自检崩溃禁用，且 PP-OCRv6 不可用", "OCR unavailable: ML Kit is disabled after self-test crash and PP-OCRv6 is unavailable")
+            val msg = tr(S.vscreen_ocr_ocr_unavailable_ml_kit_is)
             fastError = msg
             return Result(emptyList(), displayId, version, 0L, msg)
         }
-        val r = recognizeFast(displayId, frame, version)
+        val r = recognizeFast(displayId, frame, version, exactFrame)
         return if (fallback != null) r.copy(fallback = fallback) else r
     }
 
@@ -570,14 +613,14 @@ internal object VScreenOcr {
         return (counts.maxByOrNull { it.value }?.key ?: 0xFFFFFF) or 0xFF000000.toInt()
     }
 
-    private fun recognizeFast(displayId: Int, frame: Bitmap, version: Long): Result {
+    private fun recognizeFast(displayId: Int, frame: Bitmap, version: Long, exactFrame: Boolean = false): Result {
         if (mlkitCrashed) {
-            val msg = tr("ML Kit 在自检时崩溃，本版本已禁用", "ML Kit crashed in self-test and is disabled for this version")
+            val msg = tr(S.vscreen_ocr_ml_kit_crashed_in_self_2)
             fastError = msg
             return Result(emptyList(), displayId, version, 0L, msg)
         }
         val c = cache
-        if (reusable(c, displayId, frame, version)) return c!!
+        if (reusable(c, displayId, frame, version, exactFrame)) return c!!
         val t0 = SystemClock.elapsedRealtime()
         return try {
             // 1.4.2-beta6: ML Kit gets longer while an accurate reading still runs beside it (they share the CPU; on
@@ -587,7 +630,7 @@ internal object VScreenOcr {
             for (block in text.textBlocks) for (line in block.lines) items += segment(line)
             items.sortWith(compareBy<Item>({ it.box.top / 8 }, { it.box.left }))
             fastError = null
-            Result(items, displayId, version, SystemClock.elapsedRealtime() - t0, null, ScreenSig.of(frame)).also { cache = it }
+            Result(items, displayId, version, SystemClock.elapsedRealtime() - t0, null, ScreenSig.of(frame)).also { if (!exactFrame) cache = it }
         } catch (t: Throwable) {
             val cause = t.cause ?: t
             AppLogger.warning(TAG, "OCR failed: ${cause.javaClass.simpleName}: ${cause.message}")

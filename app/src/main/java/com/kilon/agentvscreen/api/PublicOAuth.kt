@@ -1,5 +1,7 @@
 package com.kilon.agentvscreen.api
 
+import com.kilon.agentvscreen.core.Clock
+import com.kilon.agentvscreen.S
 import android.app.KeyguardManager
 import android.content.Context
 import android.util.Base64
@@ -39,6 +41,8 @@ object PublicOAuth {
     const val REGISTER_WINDOW_MS = 60 * 60_000L
     const val MAX_PENDING_PAIRINGS = 1
     const val MAX_PENDING_PAIRINGS_GLOBAL = 3
+    const val MAX_QUEUED_PAIRINGS_GLOBAL = 32
+    const val CLAIM_MIN_CONFIRM_MS = 60_000L
     const val AUTHORIZE_DENY_LIMIT = 3
     const val AUTHORIZE_DENY_COOLDOWN_MS = 30 * 60_000L
     const val PAIRING_TTL_MS = 5 * 60_000L
@@ -47,6 +51,10 @@ object PublicOAuth {
     const val AUTH_CODE_TTL_MS = 10 * 60_000L
     const val ACCESS_TOKEN_TTL_MS = 60 * 60_000L
     const val REFRESH_TOKEN_TTL_MS = 30L * 24 * 60 * 60_000L
+    /** 30s in-memory idempotent retry window for a rotated refresh token whose response was lost in transit. */
+    const val REFRESH_GRACE_MS = 30_000L
+    const val TOKEN_MAX_PER_MIN = 60
+    const val TOKEN_WINDOW_MS = 60_000L
     const val TOKEN_BYTES = 32
 
     /** 8-char pairing code alphabet without 0 / O / 1 / I (7.2). */
@@ -55,6 +63,7 @@ object PublicOAuth {
 
     const val DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
     private val SUPPORTED_GRANTS = setOf("authorization_code", "refresh_token", DEVICE_GRANT)
+    private val SUPPORTED_APP_TYPES = setOf("native", "web")
     /** RFC 8628 polling interval (s); polling faster answers slow_down. */
     const val DEVICE_INTERVAL_S = 3L
     private val PKCE_VERIFIER_RE = Regex("^[A-Za-z0-9._~-]{43,128}$")
@@ -67,6 +76,8 @@ object PublicOAuth {
         val requestedScope: String?,
         var tokenId: String?,
         val createdAt: Long,
+        val verifiedDomain: String? = null,
+        val deviceOnly: Boolean = false,
     ) {
         fun json(): JSONObject = JSONObject()
             .put("client_id", clientId)
@@ -75,17 +86,56 @@ object PublicOAuth {
             .put("requested_scope", requestedScope ?: JSONObject.NULL)
             .put("token_id", tokenId ?: JSONObject.NULL)
             .put("created_at", createdAt)
+            .put("device_only", deviceOnly)
+            .apply { if (verifiedDomain != null) put("verified_domain", verifiedDomain) }
 
         companion object {
             fun fromJson(o: JSONObject): RegisteredClient? {
                 val id = o.optString("client_id").takeIf { it.isNotBlank() } ?: return null
                 val name = o.optString("client_name").ifBlank { "MCP Client" }
-                val urisArr = o.optJSONArray("redirect_uris") ?: return null
+                val deviceOnly = o.optBoolean("device_only", false)
+                val urisArr = o.optJSONArray("redirect_uris") ?: if (deviceOnly) JSONArray() else return null
                 val uris = (0 until urisArr.length()).mapNotNull { urisArr.optString(it).takeIf { u -> u.isNotBlank() } }
-                if (uris.isEmpty()) return null
+                if (uris.isEmpty() && !deviceOnly) return null
                 val reqScope = o.optString("requested_scope").takeIf { it.isNotBlank() && !o.isNull("requested_scope") }
                 val tid = o.optString("token_id").takeIf { it.isNotBlank() && !o.isNull("token_id") }
-                return RegisteredClient(id, name, uris, reqScope, tid, o.optLong("created_at", 0L))
+                val vd = o.optString("verified_domain").takeIf { it.isNotBlank() && !o.isNull("verified_domain") }
+                return RegisteredClient(id, name, uris, reqScope, tid, o.optLong("created_at", 0L), vd, deviceOnly)
+            }
+        }
+    }
+
+    /**
+     * Independent per-pairing authorization grant.
+     *
+     * Separates software metadata ([RegisteredClient], which for CIMD is shared across installations)
+     * from each approved pairing's authorization instance, internal [tokenId], permission level,
+     * task ownership, and revocation boundary.
+     */
+    data class GrantRecord(
+        val grantId: String,
+        val clientId: String,
+        val tokenId: String,
+        val issuedScope: String,
+        val createdAt: Long,
+        val sourceDisplay: String? = null,
+    ) {
+        fun json(): JSONObject = JSONObject()
+            .put("grant_id", grantId)
+            .put("client_id", clientId)
+            .put("token_id", tokenId)
+            .put("issued_scope", issuedScope)
+            .put("created_at", createdAt)
+            .apply { if (sourceDisplay != null) put("source_display", sourceDisplay) }
+
+        companion object {
+            fun fromJson(o: JSONObject): GrantRecord? {
+                val gid = o.optString("grant_id").takeIf { it.isNotBlank() } ?: return null
+                val cid = o.optString("client_id").takeIf { it.isNotBlank() } ?: return null
+                val tid = o.optString("token_id").takeIf { it.isNotBlank() } ?: return null
+                val sc = o.optString("issued_scope").takeIf { it in ALLOWED_SCOPES } ?: "look"
+                val src = o.optString("source_display").takeIf { it.isNotBlank() && !o.isNull("source_display") }
+                return GrantRecord(gid, cid, tid, sc, o.optLong("created_at", 0L), src)
             }
         }
     }
@@ -96,10 +146,12 @@ object PublicOAuth {
         val expiresAt: Long,
         val resource: String,
         val scope: String,
+        val grantId: String = "grant_$tokenId",
     ) {
         fun json(): JSONObject = JSONObject()
             .put("token_id", tokenId)
             .put("client_id", clientId)
+            .put("grant_id", grantId)
             .put("expires_at", expiresAt)
             .put("resource", resource)
             .put("scope", scope)
@@ -110,7 +162,8 @@ object PublicOAuth {
                 val cid = o.optString("client_id").takeIf { it.isNotBlank() } ?: return null
                 val res = o.optString("resource").takeIf { it.isNotBlank() } ?: return null
                 val sc = o.optString("scope").takeIf { it in ALLOWED_SCOPES } ?: "look"
-                return AccessTokenRecord(tid, cid, o.optLong("expires_at", 0L), res, sc)
+                val gid = o.optString("grant_id").takeIf { it.isNotBlank() && !o.isNull("grant_id") } ?: "grant_$tid"
+                return AccessTokenRecord(tid, cid, o.optLong("expires_at", 0L), res, sc, gid)
             }
         }
     }
@@ -122,14 +175,18 @@ object PublicOAuth {
         val resource: String,
         val scope: String,
         var retired: Boolean = false,
+        var retiredAt: Long = 0L,
+        val grantId: String = "grant_$tokenId",
     ) {
         fun json(): JSONObject = JSONObject()
             .put("token_id", tokenId)
             .put("client_id", clientId)
+            .put("grant_id", grantId)
             .put("expires_at", expiresAt)
             .put("resource", resource)
             .put("scope", scope)
             .put("retired", retired)
+            .apply { if (retiredAt > 0L) put("retired_at", retiredAt) }
 
         companion object {
             fun fromJson(o: JSONObject): RefreshTokenRecord? {
@@ -137,14 +194,36 @@ object PublicOAuth {
                 val cid = o.optString("client_id").takeIf { it.isNotBlank() } ?: return null
                 val res = o.optString("resource").takeIf { it.isNotBlank() } ?: return null
                 val sc = o.optString("scope").takeIf { it in ALLOWED_SCOPES } ?: "look"
-                return RefreshTokenRecord(tid, cid, o.optLong("expires_at", 0L), res, sc, o.optBoolean("retired", false))
+                val gid = o.optString("grant_id").takeIf { it.isNotBlank() && !o.isNull("grant_id") } ?: "grant_$tid"
+                return RefreshTokenRecord(
+                    tid, cid, o.optLong("expires_at", 0L), res, sc,
+                    o.optBoolean("retired", false),
+                    o.optLong("retired_at", 0L),
+                    gid,
+                )
             }
         }
     }
 
-    private data class AuthCodeRecord(
+    /** In-memory-only idempotent grace record for a single rotated refresh response (never persisted to disk). */
+    private class RefreshGraceEntry(
         val clientId: String,
         val tokenId: String,
+        val grantId: String,
+        val resource: String,
+        val newAccessHash: String,
+        val newRefreshHash: String,
+        val responseJson: String,
+        val expiresAt: Long,
+        var retried: Boolean = false,
+    )
+
+    private data class AuthCodeRecord(
+        val clientId: String,
+        val clientName: String,
+        val level: String,
+        val sourceDisplay: String?,
+        val approvedBy: String,
         val redirectUri: String,
         val codeChallenge: String,
         val resource: String,
@@ -165,8 +244,19 @@ object PublicOAuth {
         val selectableScopes: List<String>,
         val createdAt: Long,
         val sourceBucket: String = "unknown",
+        val sourceDisplay: String? = null,
+        val issuer: String = "",
+        val verifiedDomain: String? = null,
     ) {
-        @Volatile var status: String = "pending" // pending | approved | denied | expired | completed
+        /**
+         * Pairing lifecycle:
+         * - `queued`: no card yet (all [MAX_PENDING_PAIRINGS_GLOBAL] card slots busy, or no lock screen); the user can
+         *   still open it by entering [code] on the phone.
+         * - `claimed`: user entered [code] on the phone; StrongConfirm card is active.
+         * - `approved` / `denied` / `expired` / `completed`: settled states.
+         */
+        @Volatile var status: String = "queued"
+        @Volatile var claimedAt: Long = 0L
         @Volatile var redirectLocation: String? = null
         @Volatile var confirmId: String? = null
         /** 2.0.0-beta11: RFC 8628 device pairing (no browser, no redirect): sha256 of the device_code. */
@@ -177,7 +267,21 @@ object PublicOAuth {
         val isDevice: Boolean get() = deviceCodeHash != null
     }
 
-    data class AccessAuth(val token: Tokens.Token, val clientId: String, val scope: String)
+    sealed class ClaimResult {
+        data class Opened(val confirmId: String, val pairingId: String) : ClaimResult()
+        data object InvalidFormat : ClaimResult()
+        data object NotFound : ClaimResult()
+        data object Expired : ClaimResult()
+        data object TooManyActive : ClaimResult()
+        data object NoLockscreen : ClaimResult()
+    }
+
+    data class AccessAuth(
+        val token: Tokens.Token,
+        val clientId: String,
+        val scope: String,
+        val grantId: String = "grant_${token.id}",
+    )
 
     /**
      * 2.0.0-beta11 (review): the one rule for what a public credential may do: the scope it was issued with (the level
@@ -195,8 +299,10 @@ object PublicOAuth {
     private val lock = Any()
     private val rng = SecureRandom()
     private val clients = LinkedHashMap<String, RegisteredClient>()
+    private val grants = LinkedHashMap<String, GrantRecord>()
     private val accessTokens = HashMap<String, AccessTokenRecord>()
     private val refreshTokens = HashMap<String, RefreshTokenRecord>()
+    private val refreshGrace = HashMap<String, RefreshGraceEntry>()
     private val authCodes = HashMap<String, AuthCodeRecord>()
     private val pairings = LinkedHashMap<String, Pairing>()
     /** Bounded history of access-token hash -> clientId so expired/revoked tokens from known clients still bucket by client_id. */
@@ -205,14 +311,26 @@ object PublicOAuth {
     }
     private val registerTimesGlobal = ArrayDeque<Long>()
     private val registerTimesBySource = HashMap<String, ArrayDeque<Long>>()
+    private val tokenTimesBySource = HashMap<String, ArrayDeque<Long>>()
     private val deniesBySource = HashMap<String, Int>()
     private val denyCooldownBySource = HashMap<String, Long>()
 
     @Volatile private var storageFile: File? = null
-    @Volatile internal var clock: () -> Long = { System.currentTimeMillis() }
+    private val wallClock: () -> Long = Clock::wallMs
+    @Volatile internal var clock: () -> Long = wallClock
+    private fun monoAt(wall: Long = nowMs()): Long =
+        if (clock === wallClock && clockOffsetMs == 0L) Clock.monoMs() else wall
     @Volatile internal var clockOffsetMs: Long = 0L
     @Volatile internal var deviceSecureCheck: (Context) -> Boolean = { ctx ->
         runCatching { ctx.getSystemService(KeyguardManager::class.java)?.isDeviceSecure == true }.getOrDefault(false)
+    }
+    @Volatile internal var pairingAllowedCheck: () -> Boolean = {
+        com.kilon.agentvscreen.host.PublicAccess.isPairingAllowed(nowMs())
+    }
+    @Volatile internal var onPairingApprovedHook: () -> Unit = {
+        if (com.kilon.agentvscreen.host.PublicAccess.strictPairingWindow) {
+            com.kilon.agentvscreen.host.PublicAccess.closePairingWindow()
+        }
     }
     /** Debug/test-only seam (ignored whenever `!BuildConfig.DEBUG`). */
     @Volatile internal var pairingPresenterOverride: ((Context, Pairing, (String) -> Unit, () -> Unit) -> String?)? = null
@@ -227,8 +345,10 @@ object PublicOAuth {
         synchronized(lock) {
             storageFile = file
             clients.clear()
+            grants.clear()
             accessTokens.clear()
             refreshTokens.clear()
+            refreshGrace.clear()
             if (file.isFile) {
                 runCatching {
                     val root = JSONObject(file.readText(Charsets.UTF_8))
@@ -236,6 +356,13 @@ object PublicOAuth {
                         for (i in 0 until arr.length()) {
                             arr.optJSONObject(i)?.let { RegisteredClient.fromJson(it) }?.let { c ->
                                 clients[c.clientId] = c
+                            }
+                        }
+                    }
+                    root.optJSONArray("grants")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            arr.optJSONObject(i)?.let { GrantRecord.fromJson(it) }?.let { g ->
+                                grants[g.grantId] = g
                             }
                         }
                     }
@@ -253,10 +380,24 @@ object PublicOAuth {
                             }
                         }
                     }
+                    // Backward compatibility: synthesize GrantRecord for legacy entries persisted before grants existed.
+                    val knownGrantTokens = grants.values.mapTo(HashSet()) { it.tokenId }
+                    clients.values.forEach { c ->
+                        val tid = c.tokenId
+                        if (tid != null && tid !in knownGrantTokens) {
+                            val gid = "grant_$tid"
+                            val sc = c.requestedScope?.let { if ("operate" in it) "operate" else "look" } ?: "look"
+                            grants[gid] = GrantRecord(gid, c.clientId, tid, sc, c.createdAt)
+                            knownGrantTokens += tid
+                        }
+                    }
                     pruneExpiredLocked(nowMs())
                 }.onFailure { AppLogger.warning(TAG, "load store failed: ${it.message}") }
                 // 2.0.0-beta14: names cut at 16 characters by earlier versions get their full client_name back.
                 clients.values.forEach { c -> c.tokenId?.let { runCatching { Tokens.restorePublicName(it, c.clientName) } } }
+                grants.values.forEach { g ->
+                    clients[g.clientId]?.clientName?.let { name -> runCatching { Tokens.restorePublicName(g.tokenId, name) } }
+                }
             }
         }
     }
@@ -269,6 +410,9 @@ object PublicOAuth {
             val cArr = JSONArray()
             clients.values.forEach { cArr.put(it.json()) }
             root.put("clients", cArr)
+            val gArr = JSONArray()
+            grants.values.forEach { gArr.put(it.json()) }
+            root.put("grants", gArr)
             val aObj = JSONObject()
             accessTokens.forEach { (h, r) -> aObj.put(h, r.json()) }
             root.put("access_tokens", aObj)
@@ -288,18 +432,28 @@ object PublicOAuth {
         }.onFailure { AppLogger.warning(TAG, "save store failed: ${it.message}") }
     }
 
+    /** OAuth token expiration is persisted as epoch ms; reject a wall rollback before the token could have been issued. */
+    private fun liveWallToken(expires: Long, wall: Long, ttlMs: Long): Boolean =
+        expires > wall && wall >= expires - ttlMs
+
     private fun pruneExpiredLocked(now: Long) {
-        accessTokens.entries.removeAll { it.value.expiresAt <= now }
-        refreshTokens.entries.removeAll { it.value.expiresAt <= now }
-        authCodes.entries.removeAll { it.value.expiresAt <= now }
+        val tick = monoAt(now)
+        accessTokens.entries.removeAll { !liveWallToken(it.value.expiresAt, now, ACCESS_TOKEN_TTL_MS) }
+        refreshTokens.entries.removeAll { !liveWallToken(it.value.expiresAt, now, REFRESH_TOKEN_TTL_MS) }
+        refreshGrace.entries.removeAll { it.value.expiresAt <= tick }
+        authCodes.entries.removeAll { it.value.expiresAt <= tick }
         val it = pairings.entries.iterator()
         while (it.hasNext()) {
             val p = it.next().value
-            if (p.status == "pending" && now - p.createdAt >= PAIRING_TTL_MS) {
+            val queuedExpired = p.status == "queued" && monoAt(now) - p.createdAt >= PAIRING_TTL_MS
+            val claimedExpired = p.status == "claimed" &&
+                monoAt(now) - p.createdAt >= PAIRING_TTL_MS &&
+                (p.claimedAt == 0L || monoAt(now) - p.claimedAt >= CLAIM_MIN_CONFIRM_MS)
+            if (queuedExpired || claimedExpired) {
                 p.status = "expired"
                 p.redirectLocation = null
             }
-            if (now - p.createdAt >= PAIRING_TTL_MS * 2) {
+            if (monoAt(now) - p.createdAt >= PAIRING_TTL_MS * 2) {
                 it.remove()
             }
         }
@@ -417,6 +571,27 @@ object PublicOAuth {
         return "${String(chars, 0, 4)}-${String(chars, 4, 4)}"
     }
 
+    /**
+     * Normalize a user-entered pairing code (accepts lowercase, spaces, hyphens, and underscores) into
+     * canonical `XXXX-XXXX` using [PAIRING_ALPHABET], or null if invalid.
+     */
+    fun normalizePairingCode(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = buildString(8) {
+            for (ch in raw.trim().uppercase(java.util.Locale.ROOT)) {
+                when (ch) {
+                    '-', '_', ' ', '\t', '\r', '\n', '－', '—', '–' -> continue
+                    else -> {
+                        if (ch !in PAIRING_ALPHABET) return null
+                        append(ch)
+                    }
+                }
+            }
+        }
+        if (cleaned.length != 8) return null
+        return "${cleaned.substring(0, 4)}-${cleaned.substring(4, 8)}"
+    }
+
     private fun oauthError(status: Int, error: String, desc: String): ApiServer.Resp =
         ApiServer.Resp.json(
             JSONObject().put("error", error).put("error_description", desc),
@@ -453,11 +628,24 @@ object PublicOAuth {
                 .put("device_authorization_endpoint", "$cleanBase/oauth/device_authorization")
                 .put("code_challenge_methods_supported", JSONArray().put("S256"))
                 .put("token_endpoint_auth_methods_supported", JSONArray().put("none"))
+                .put("authorization_response_iss_parameter_supported", true)
                 .put("scopes_supported", JSONArray(ALLOWED_SCOPES)),
+                // client_id_metadata_document_supported is deliberately not advertised: with CIMD the phone has to fetch
+                // the client's metadata document itself, which depends on the phone's own network path (per-app VPN
+                // rules, region gates, blocked hosts) and fails there in ways the user cannot fix from the app. Clients
+                // then register through registration_endpoint (DCR), which needs no outbound request from the phone.
+                // A client that sends a URL client_id anyway is still resolved by CimdResolver.
         )
     }
 
     // ── Source bucketing (beta8 Section I: IPv4 /32, IPv6 /64, tailnet:<bucket>) ──
+
+    /** Strict syntactic IPv4 / IPv6 literal validation without DNS resolution. */
+    fun isValidIpLiteral(raw: String?): Boolean {
+        val s = raw?.trim() ?: return false
+        if (s.length !in 2..45) return false
+        return parseIpv4(s) != null || parseIpv6(s) != null
+    }
 
     /**
      * Normalize the `X-AVS-Public-Src` header injected by `tsbridge` into a stable rate-limit bucket key:
@@ -474,6 +662,13 @@ object PublicOAuth {
             return "tailnet:" + normalizeIpBucket(rest)
         }
         return normalizeIpBucket(raw)
+    }
+
+    /** Human-readable source address extracted from `X-AVS-Public-Src` for the confirmation card, or null if unknown. */
+    fun sourceDisplay(rawHeader: String?): String? {
+        val raw = rawHeader?.trim()?.replace(Regex("[\\r\\n\\t]+"), "")?.take(64)
+        if (raw.isNullOrEmpty() || raw.equals("unknown", ignoreCase = true)) return null
+        return raw
     }
 
     private fun normalizeIpBucket(input: String): String {
@@ -569,6 +764,10 @@ object PublicOAuth {
     fun handleRegister(r: ApiServer.Req): ApiServer.Resp {
         val now = nowMs()
         val src = sourceBucket(r.headers["x-avs-public-src"])
+        if (!pairingAllowedCheck()) {
+            Audit.security("public_register_window_closed", "src=$src")
+            return oauthError(403, "access_denied", "Pairing window is closed on the phone")
+        }
         val limitReason: String? = synchronized(lock) {
             while (registerTimesGlobal.isNotEmpty() && now - registerTimesGlobal.first() >= REGISTER_WINDOW_MS) {
                 registerTimesGlobal.removeFirst()
@@ -635,11 +834,16 @@ object PublicOAuth {
             }
         }
 
+        val appType = body.optString("application_type").takeIf { it.isNotBlank() && !body.isNull("application_type") }
+        if (appType != null && appType !in SUPPORTED_APP_TYPES) {
+            return oauthError(400, "invalid_client_metadata", "Supported application_type: native, web")
+        }
+
         val rawName = body.optString("client_name").trim().replace(Regex("[\\r\\n\\t]+"), " ").take(64)
         val clientName = rawName.ifEmpty { "MCP Client" }
         val reqScope = body.optString("scope").takeIf { it.isNotBlank() && !body.isNull("scope") }?.take(128)
         val clientId = "pub_" + randomHex(12)
-        val client = RegisteredClient(clientId, clientName, uris, reqScope, null, now)
+        val client = RegisteredClient(clientId, clientName, uris, reqScope, null, now, deviceOnly = deviceOnly)
 
         synchronized(lock) {
             clients[clientId] = client
@@ -655,10 +859,58 @@ object PublicOAuth {
             .put("response_types", JSONArray().put("code"))
             .put("token_endpoint_auth_method", "none")
             .put("client_id_issued_at", now / 1000L)
+        if (appType != null) resp.put("application_type", appType)
         return ApiServer.Resp.json(resp, 201)
     }
 
     // ── Authorization + Pairing page (7.2, 7.3, 7.7, 7.8 #5–#6) ────────────
+
+    /**
+     * [forBrowser]: the caller is a person's browser (the authorize page), so a CIMD failure is shown as a readable page
+     * instead of raw JSON (CIMD §6.1: do not redirect to the client, inform the user).
+     */
+    private fun resolveClient(
+        clientId: String,
+        src: String,
+        unknownMsg: String,
+        forBrowser: Boolean = false,
+    ): Pair<RegisteredClient?, ApiServer.Resp?> {
+        if (CimdResolver.isCimdClientId(clientId)) {
+            if (!pairingAllowedCheck()) {
+                Audit.security("public_cimd_window_closed", "src=$src client=$clientId")
+                return null to oauthError(403, "access_denied", "Pairing window is closed on the phone")
+            }
+            return when (val r = CimdResolver.resolve(clientId, src)) {
+                is CimdResolver.Result.Error -> null to if (forBrowser) cimdErrorPage(clientId, r) else oauthError(r.httpStatus, r.oauthError, r.description)
+                is CimdResolver.Result.Ok -> {
+                    val doc = r.doc
+                    val now = nowMs()
+                    val upserted = synchronized(lock) {
+                        val existing = clients[clientId]
+                        // CIMD identifies client software, NOT an installation; keep tokenId = null here and
+                        // bind each approved pairing to its own independent GrantRecord + Tokens.Token.
+                        val updated = RegisteredClient(
+                            clientId = clientId,
+                            clientName = doc.clientName,
+                            redirectUris = doc.redirectUris,
+                            requestedScope = doc.requestedScope,
+                            tokenId = null,
+                            createdAt = existing?.createdAt ?: now,
+                            verifiedDomain = doc.verifiedDomain,
+                            deviceOnly = doc.deviceOnly,
+                        )
+                        clients[clientId] = updated
+                        saveLocked()
+                        updated
+                    }
+                    upserted to null
+                }
+            }
+        }
+        val existing = synchronized(lock) { clients[clientId] }
+            ?: return null to oauthError(400, "invalid_client", unknownMsg)
+        return existing to null
+    }
 
     fun handleAuthorize(ctx: Context, r: ApiServer.Req, base: String): ApiServer.Resp {
         val now = nowMs()
@@ -668,8 +920,10 @@ object PublicOAuth {
         }
         val clientId = r.q("client_id")?.takeIf { it.isNotBlank() }
             ?: return oauthError(400, "invalid_request", "client_id is required")
-        val client = synchronized(lock) { clients[clientId] }
-            ?: return oauthError(400, "invalid_client", "Unknown client_id")
+        val rawSrc = r.headers["x-avs-public-src"]
+        val src = sourceBucket(rawSrc)
+        val (client, clientErr) = resolveClient(clientId, src, "Unknown client_id", forBrowser = true)
+        if (clientErr != null || client == null) return clientErr ?: oauthError(400, "invalid_client", "Unknown client_id")
 
         val redirectUri = r.q("redirect_uri")?.takeIf { it.isNotBlank() }
             ?: return oauthError(400, "invalid_request", "redirect_uri is required")
@@ -695,8 +949,8 @@ object PublicOAuth {
             Audit.security("public_authorize_no_lockscreen", "client=$clientId")
             return ApiServer.Resp.html(
                 errorPageHtml(
-                    tr("无法授权：手机未设置锁屏密码", "Authorization refused: phone has no screen lock"),
-                    tr("公网接入要求手机已设置锁屏密码或生物识别，不允许长按确认。", "Public MCP requires a screen lock PIN or biometric on the phone."),
+                    tr(S.public_oauth_authorization_refused_phone_has_no),
+                    tr(S.public_oauth_public_mcp_requires_a_screen),
                 ),
                 403,
             )
@@ -705,12 +959,13 @@ object PublicOAuth {
         val state = r.q("state")
         val selectableScopes = resolveSelectableScopes(client.requestedScope, r.q("scope"))
         val redirectHost = runCatching { URI(redirectUri).host }.getOrNull().orEmpty()
-        val src = sourceBucket(r.headers["x-avs-public-src"])
+        val srcDisplay = sourceDisplay(rawSrc)
 
-        val pairing = when (val started = startPairing(ctx, client, redirectUri, redirectHost, challenge, boundResource, state, selectableScopes, src, null)) {
+        val pairing = when (val started = startPairing(client, redirectUri, redirectHost, challenge, boundResource, state, selectableScopes, src, srcDisplay, null, base.trimEnd('/'))) {
             is Started.Ok -> started.pairing
             is Started.Refused -> return started.resp
         }
+        presentOnPhone(ctx, pairing)
         val html = pairingPageHtml(pairing)
         val csp = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'"
         return ApiServer.Resp.html(html, 200, mapOf("Content-Security-Policy" to csp))
@@ -721,9 +976,13 @@ object PublicOAuth {
         class Refused(val resp: ApiServer.Resp) : Started()
     }
 
-    /** The one way a pairing starts (browser authorize and RFC 8628 device authorization): limits, record, phone card. */
+    /**
+     * The one way a pairing starts (browser authorize and RFC 8628 device authorization): checks the optional
+     * strict pairing window and rate limits and records a `"queued"` entry; the caller then shows its confirmation
+     * card on the phone right away ([presentOnPhone]). When the card slots are full the entry stays queued (bounded,
+     * FIFO) and the user can open it by its pairing code in [claimPairingByCode].
+     */
     private fun startPairing(
-        ctx: Context,
         client: RegisteredClient,
         redirectUri: String,
         redirectHost: String,
@@ -732,28 +991,47 @@ object PublicOAuth {
         state: String?,
         selectableScopes: List<String>,
         src: String,
+        srcDisplay: String?,
         deviceCodeHash: String?,
+        issuer: String = "",
     ): Started {
         val now = nowMs()
         val clientId = client.clientId
+        if (!pairingAllowedCheck()) {
+            Audit.security("public_pairing_window_closed", "src=$src client=$clientId")
+            return Started.Refused(oauthError(403, "access_denied", "Pairing window is closed on the phone"))
+        }
         val pairing: Pairing = synchronized(lock) {
             pruneExpiredLocked(now)
             val cooldownUntil = denyCooldownBySource[src] ?: 0L
-            if (now < cooldownUntil) {
-                val leftMin = ((cooldownUntil - now) / 60_000L).coerceAtLeast(1L)
+            if (monoAt(now) < cooldownUntil) {
+                val leftMin = ((cooldownUntil - monoAt(now)) / 60_000L).coerceAtLeast(1L)
                 return Started.Refused(oauthError(429, "access_denied", "Authorization temporarily locked after repeated denials; retry in $leftMin min"))
             }
-            val livePending = pairings.values.filter { it.status == "pending" && now - it.createdAt < PAIRING_TTL_MS }
-            if (livePending.count { it.sourceBucket == src } >= MAX_PENDING_PAIRINGS) {
-                return Started.Refused(oauthError(429, "temporarily_unavailable", "A pairing confirmation from this source is already pending on the phone"))
+            val liveActive = pairings.values.filter { (it.status == "queued" || it.status == "claimed") && monoAt(now) - it.createdAt < PAIRING_TTL_MS }
+            if (liveActive.count { it.sourceBucket == src } >= MAX_PENDING_PAIRINGS) {
+                return Started.Refused(oauthError(429, "temporarily_unavailable", "A pairing request from this source is already waiting; approve or deny it on the phone, or wait for it to expire"))
             }
-            if (livePending.size >= MAX_PENDING_PAIRINGS_GLOBAL) {
-                return Started.Refused(oauthError(429, "temporarily_unavailable", "Too many pairing confirmations are already pending on the phone"))
+            // Bound the overflow queue with FIFO eviction of the oldest unclaimed entry so remote floods from
+            // distinct IPs cannot DoS legitimate pairings or evict an already-claimed confirmation card.
+            val liveQueued = pairings.values.filter { it.status == "queued" && monoAt(now) - it.createdAt < PAIRING_TTL_MS }
+            if (liveQueued.size >= MAX_QUEUED_PAIRINGS_GLOBAL) {
+                liveQueued.minByOrNull { it.createdAt }?.let { oldest ->
+                    oldest.status = "expired"
+                    oldest.redirectLocation = null
+                    pairings.remove(oldest.id)
+                }
             }
             val pid = "pair_" + randomHex(12)
+            var code = generatePairingCode()
+            var attempts = 0
+            while (attempts < 8 && pairings.values.any { it.code == code }) {
+                code = generatePairingCode()
+                attempts++
+            }
             val p = Pairing(
                 id = pid,
-                code = generatePairingCode(),
+                code = code,
                 clientId = clientId,
                 clientName = client.clientName,
                 redirectUri = redirectUri,
@@ -762,22 +1040,119 @@ object PublicOAuth {
                 resource = boundResource,
                 state = state,
                 selectableScopes = selectableScopes,
-                createdAt = now,
+                createdAt = monoAt(now),
                 sourceBucket = src,
+                sourceDisplay = srcDisplay,
+                issuer = issuer,
+                verifiedDomain = client.verifiedDomain,
             )
             p.deviceCodeHash = deviceCodeHash
             pairings[pid] = p
             p
         }
+        Audit.security("public_pairing_queued", "client=$clientId src=$src")
+        return Started.Ok(pairing)
+    }
 
+    /**
+     * The phone shows the pairing card at once (notification, and the card itself when the app is in front), as before
+     * 2.0.1. Only when [MAX_PENDING_PAIRINGS_GLOBAL] cards are already open does a request stay queued; the user can
+     * still open it by its code on the Public MCP page, so a flood from many addresses cannot lock a real client out.
+     */
+    private fun presentOnPhone(ctx: Context, pairing: Pairing) {
+        val r = claimPairingByCode(ctx, pairing.code, openActivity = false, postNotify = true)
+        if (r !is ClaimResult.Opened) Audit.security("public_pairing_kept_queued", "client=${pairing.clientId} src=${pairing.sourceBucket} result=${r.javaClass.simpleName}")
+    }
+
+    /**
+     * Pairing claim by code: opens a pairing's confirmation card. Called right after a pairing starts
+     * (automatic, with a notification) and when the user enters the 8-char code by hand for a request that
+     * stayed queued. It creates a [StrongConfirm] pairing card (with
+     * source address and self-reported client name) and open [com.kilon.agentvscreen.ui.StrongConfirmActivity].
+     */
+    fun claimPairingByCode(ctx: Context, rawCode: String, openActivity: Boolean = true, postNotify: Boolean = false): ClaimResult {
+        if (!deviceSecureCheck(ctx)) return ClaimResult.NoLockscreen
+        val norm = normalizePairingCode(rawCode) ?: return ClaimResult.InvalidFormat
+        val now = nowMs()
         val presenter = if (BuildConfig.DEBUG) pairingPresenterOverride else null
-        pairing.confirmId = if (presenter != null) {
+
+        var reuseConfirmId: String? = null
+        var claimedPairing: Pairing? = null
+        var failure: ClaimResult? = null
+
+        synchronized(lock) {
+            pruneExpiredLocked(now)
+            var matched: Pairing? = null
+            for (p in pairings.values) {
+                if (ApiServer.constTimeEq(p.code, norm)) {
+                    matched = p
+                }
+            }
+            if (matched == null) {
+                failure = ClaimResult.NotFound
+                return@synchronized
+            }
+            when (matched.status) {
+                "claimed" -> {
+                    val existingCid = matched.confirmId
+                    val stillOpen = existingCid != null && (
+                        StrongConfirm.byId(existingCid)?.answer == null ||
+                            (presenter != null && existingCid.startsWith("debug_"))
+                        )
+                    if (stillOpen) {
+                        reuseConfirmId = existingCid
+                        claimedPairing = matched
+                    } else if (monoAt(now) - matched.createdAt >= PAIRING_TTL_MS) {
+                        matched.status = "expired"
+                        matched.redirectLocation = null
+                        failure = ClaimResult.Expired
+                    } else {
+                        matched.claimedAt = monoAt(now)
+                        claimedPairing = matched
+                    }
+                }
+                "queued" -> {
+                    if (monoAt(now) - matched.createdAt >= PAIRING_TTL_MS) {
+                        matched.status = "expired"
+                        matched.redirectLocation = null
+                        failure = ClaimResult.Expired
+                    } else {
+                        val liveClaimed = pairings.values.count { it.status == "claimed" }
+                        if (liveClaimed >= MAX_PENDING_PAIRINGS_GLOBAL) {
+                            failure = ClaimResult.TooManyActive
+                        } else {
+                            matched.status = "claimed"
+                            matched.claimedAt = monoAt(now)
+                            claimedPairing = matched
+                        }
+                    }
+                }
+                "expired", "denied", "approved", "completed" -> {
+                    failure = ClaimResult.Expired
+                }
+                else -> {
+                    failure = ClaimResult.NotFound
+                }
+            }
+        }
+
+        failure?.let { return it }
+        val pairing = claimedPairing ?: return ClaimResult.NotFound
+        reuseConfirmId?.let { existingCid ->
+            if (openActivity && presenter == null) {
+                com.kilon.agentvscreen.ui.StrongConfirmActivity.open(ctx, existingCid)
+            }
+            return ClaimResult.Opened(existingCid, pairing.id)
+        }
+
+        val validMs = maxOf(CLAIM_MIN_CONFIRM_MS, PAIRING_TTL_MS - (monoAt(now) - pairing.createdAt))
+        val confirmId = if (presenter != null) {
             presenter(
                 ctx,
                 pairing,
                 { grantedScope -> onPairingApproved(pairing, grantedScope, StrongConfirm.BY_BIOMETRIC) },
                 { onPairingDenied(pairing) },
-            )
+            ) ?: "debug_${pairing.id}"
         } else {
             StrongConfirm.createPublicPairingRequest(
                 ctx = ctx,
@@ -787,7 +1162,10 @@ object PublicOAuth {
                 redirectHost = pairing.redirectHost,
                 pairingCode = pairing.code,
                 selectableScopes = pairing.selectableScopes,
-                validMs = PAIRING_TTL_MS,
+                validMs = validMs,
+                sourceAddress = pairing.sourceDisplay,
+                postNotify = postNotify,
+                clientVerifiedDomain = pairing.verifiedDomain,
                 onApproveWithScope = { grantedScope ->
                     onPairingApproved(pairing, grantedScope, StrongConfirm.BY_BIOMETRIC)
                 },
@@ -796,19 +1174,27 @@ object PublicOAuth {
                 },
             ).id
         }
-        return Started.Ok(pairing)
+        pairing.confirmId = confirmId
+        Audit.security("public_pairing_claimed", "client=${pairing.clientId} src=${pairing.sourceBucket}")
+        if (openActivity && presenter == null) {
+            com.kilon.agentvscreen.ui.StrongConfirmActivity.open(ctx, confirmId)
+        }
+        return ClaimResult.Opened(confirmId, pairing.id)
     }
 
     /**
-     * 2.0.0-beta11: RFC 8628 device authorization. The phone shows its pairing card at once (same card, same
-     * limits as the browser flow); the client shows user_code to the user and polls the token endpoint.
+     * 2.0.0-beta11: RFC 8628 device authorization. Starts a pairing and shows its confirmation card on the
+     * phone; the user checks that `user_code` matches what the client shows, approves, and the client polls the
+     * token endpoint.
      */
     fun handleDeviceAuthorization(ctx: Context, r: ApiServer.Req, base: String): ApiServer.Resp {
         val form = HttpCore.parseForm(r.bodyText)
         fun f(k: String): String? = form[k]?.firstOrNull()?.takeIf { it.isNotBlank() }
         val clientId = f("client_id") ?: return oauthError(400, "invalid_request", "client_id is required")
-        val client = synchronized(lock) { clients[clientId] }
-            ?: return oauthError(400, "invalid_client", "Unknown client_id (register at /oauth/register first)")
+        val rawSrc = r.headers["x-avs-public-src"]
+        val src = sourceBucket(rawSrc)
+        val (client, clientErr) = resolveClient(clientId, src, "Unknown client_id (register at /oauth/register first)")
+        if (clientErr != null || client == null) return clientErr ?: oauthError(400, "invalid_client", "Unknown client_id")
         val expectedResource = mcpResource(base)
         val reqResource = f("resource")
         if (reqResource != null && !matchesResource(reqResource, expectedResource)) {
@@ -819,12 +1205,13 @@ object PublicOAuth {
             return oauthError(403, "access_denied", "Public MCP requires a screen lock PIN or biometric on the phone")
         }
         val rawDevice = randomToken()
-        val src = sourceBucket(r.headers["x-avs-public-src"])
+        val srcDisplay = sourceDisplay(rawSrc)
         val scopes = resolveSelectableScopes(client.requestedScope, f("scope"))
-        val pairing = when (val started = startPairing(ctx, client, "", tr("无回调地址（设备码配对）", "no redirect (device code)"), "", expectedResource, null, scopes, src, Tokens.sha256(rawDevice))) {
+        val pairing = when (val started = startPairing(client, "", tr(S.public_oauth_no_redirect_device_code), "", expectedResource, null, scopes, src, srcDisplay, Tokens.sha256(rawDevice))) {
             is Started.Ok -> started.pairing
             is Started.Refused -> return started.resp
         }
+        presentOnPhone(ctx, pairing)
         val verify = "${base.trimEnd('/')}/oauth/device"
         return ApiServer.Resp.json(
             JSONObject()
@@ -834,18 +1221,15 @@ object PublicOAuth {
                 .put("verification_uri_complete", "$verify?user_code=" + URLEncoder.encode(pairing.code, "UTF-8"))
                 .put("expires_in", PAIRING_TTL_MS / 1000L)
                 .put("interval", DEVICE_INTERVAL_S)
-                .put("message", "Approve on the phone: Agent-VScreen shows a pairing card now. Tell the user to check that its code is ${pairing.code}. No browser is needed."),
+                .put("message", "A confirmation card is now on the phone (Agent-VScreen). Check that it shows pairing code ${pairing.code}, then approve there. No browser is needed."),
         )
     }
 
-    /** verification_uri page: there is nothing to type, the approval happens on the phone. */
+    /** verification_uri page: instructs the user to enter the pairing code in Agent-VScreen on the phone. */
     fun devicePageHtml(): ApiServer.Resp = ApiServer.Resp.html(
         errorPageHtml(
-            tr("请在手机上批准", "Approve on your phone"),
-            tr(
-                "Agent-VScreen 已在手机上弹出配对确认。核对卡片上的配对码和 agent 告诉你的一致后批准即可，这个页面不用操作。",
-                "Agent-VScreen shows a pairing card on the phone. Check that its code matches the one the agent gave you and approve it there; nothing to do on this page.",
-            ),
+            tr(S.public_oauth_approve_on_your_phone),
+            tr(S.public_oauth_a_confirmation_card_is_on),
         ),
         200,
     )
@@ -860,10 +1244,10 @@ object PublicOAuth {
             val p = pairings.values.firstOrNull { it.deviceCodeHash == hash }
                 ?: return oauthError(400, "expired_token", "device_code is unknown or expired; start again at /oauth/device_authorization")
             if (p.clientId != clientId) return oauthError(400, "invalid_grant", "client_id mismatch")
-            val tooFast = p.lastPollAt != 0L && now - p.lastPollAt < DEVICE_INTERVAL_S * 1000L
-            p.lastPollAt = now
+            val tooFast = p.lastPollAt != 0L && monoAt(now) - p.lastPollAt < DEVICE_INTERVAL_S * 1000L
+            p.lastPollAt = monoAt(now)
             when (p.status) {
-                "pending" -> return if (tooFast) oauthError(400, "slow_down", "Poll every $DEVICE_INTERVAL_S s or slower")
+                "queued", "claimed" -> return if (tooFast) oauthError(400, "slow_down", "Poll every $DEVICE_INTERVAL_S s or slower")
                 else oauthError(400, "authorization_pending", "Waiting for the user to approve on the phone")
                 "denied" -> return oauthError(400, "access_denied", "The user denied the pairing on the phone")
                 "approved" -> {
@@ -887,8 +1271,13 @@ object PublicOAuth {
             pruneExpiredLocked(now)
             val p = pairings[pid] ?: return oauthError(404, "not_found", "unknown pairing id")
             when (p.status) {
-                "pending" -> {
-                    val left = ((p.createdAt + PAIRING_TTL_MS - now) / 1000L).coerceAtLeast(1L)
+                "queued", "claimed" -> {
+                    val deadline = if (p.status == "claimed" && p.claimedAt > 0L) {
+                        maxOf(p.createdAt + PAIRING_TTL_MS, p.claimedAt + CLAIM_MIN_CONFIRM_MS)
+                    } else {
+                        p.createdAt + PAIRING_TTL_MS
+                    }
+                    val left = ((deadline - monoAt(now)) / 1000L).coerceAtLeast(1L)
                     JSONObject().put("status", "pending").put("expires_in", left)
                 }
                 "approved" -> {
@@ -911,48 +1300,42 @@ object PublicOAuth {
         // 2.0.0-beta8 (feedback 2): the pairing card picks a level; the OAuth scope follows from it, capped by what the client asked.
         val level = Tokens.levelOf(rawLevel)?.takeIf { "operate" in pairing.selectableScopes && it in Tokens.PUBLIC_LEVELS } ?: Tokens.LOOK
         val safeScope = Tokens.scopeOfLevel(level).let { if (it == "look") "look" else "operate" }
-        var tokenId: String? = null
         val ok = synchronized(lock) {
             pruneExpiredLocked(now)
-            if (pairing.status != "pending" || now - pairing.createdAt >= PAIRING_TTL_MS) {
-                pairing.status = "expired"
+            val expired = monoAt(now) - pairing.createdAt >= PAIRING_TTL_MS &&
+                (pairing.claimedAt == 0L || monoAt(now) - pairing.claimedAt >= CLAIM_MIN_CONFIRM_MS)
+            if (pairing.status != "claimed" || expired) {
+                if (expired) pairing.status = "expired"
                 return@synchronized false
             }
             val client = clients[pairing.clientId] ?: return@synchronized false
-            val existingTok = client.tokenId?.let { Tokens.byId(it) }?.takeIf { it.publicOnly }
-            val tok = if (existingTok != null) {
-                Tokens.setLevel(existingTok.id, level)
-                Tokens.byId(existingTok.id) ?: existingTok
-            } else {
-                Tokens.createPublic(client.clientName, safeScope).also { created ->
-                    client.tokenId = created.id
-                    Tokens.setLevel(created.id, level)
-                }
-            }
-            tokenId = tok.id
             deniesBySource.remove(pairing.sourceBucket)
 
+            // Defer minting the persistent public Token & GrantRecord until POST /oauth/token actually exchanges
+            // this one-time code with a valid PKCE verifier. If the client callback fails (e.g. account_banned,
+            // network error, user closed tab), no zombie "connected agent" entry is left behind in the app.
             val rawCode = randomToken()
             val codeHash = Tokens.sha256(rawCode)
             authCodes[codeHash] = AuthCodeRecord(
                 clientId = pairing.clientId,
-                tokenId = tok.id,
+                clientName = client.clientName,
+                level = level,
+                sourceDisplay = pairing.sourceDisplay,
+                approvedBy = by,
                 redirectUri = pairing.redirectUri,
                 codeChallenge = pairing.codeChallenge,
                 resource = pairing.resource,
                 grantedScope = safeScope,
-                expiresAt = now + AUTH_CODE_TTL_MS,
+                expiresAt = monoAt(now) + AUTH_CODE_TTL_MS,
             )
             if (pairing.isDevice) pairing.deviceAuthCode = rawCode
-            else pairing.redirectLocation = buildRedirectUrl(pairing.redirectUri, rawCode, pairing.state)
+            else pairing.redirectLocation = buildRedirectUrl(pairing.redirectUri, rawCode, pairing.state, pairing.issuer)
             pairing.status = "approved"
-            saveLocked()
             true
         }
-        val tid = tokenId
-        if (ok && tid != null) {
-            StrongConfirm.recordPublicPairingApproval(tid, "public:${pairing.clientId}", safeScope, by)
-            Audit.security("public_pairing_approved", "client=${pairing.clientId} token=$tid scope=$safeScope")
+        if (ok) {
+            Audit.security("public_pairing_approved", "client=${pairing.clientId} scope=$safeScope (awaiting token exchange)")
+            onPairingApprovedHook()
         }
     }
 
@@ -960,12 +1343,12 @@ object PublicOAuth {
         val now = nowMs()
         var enteredCooldown = false
         synchronized(lock) {
-            if (pairing.status != "pending") return
+            if (pairing.status != "claimed") return
             pairing.status = "denied"
             pairing.redirectLocation = null
             val n = (deniesBySource[pairing.sourceBucket] ?: 0) + 1
             if (n >= AUTHORIZE_DENY_LIMIT) {
-                denyCooldownBySource[pairing.sourceBucket] = now + AUTHORIZE_DENY_COOLDOWN_MS
+                denyCooldownBySource[pairing.sourceBucket] = monoAt(now) + AUTHORIZE_DENY_COOLDOWN_MS
                 deniesBySource[pairing.sourceBucket] = 0
                 enteredCooldown = true
             } else {
@@ -979,10 +1362,10 @@ object PublicOAuth {
 
     internal fun latestPendingPairingForTests(): Pairing? = synchronized(lock) {
         pruneExpiredLocked(nowMs())
-        pairings.values.lastOrNull { it.status == "pending" }
+        pairings.values.lastOrNull { it.status == "queued" || it.status == "claimed" }
     }
 
-    private fun buildRedirectUrl(redirectUri: String, code: String, state: String?): String {
+    private fun buildRedirectUrl(redirectUri: String, code: String, state: String?, issuer: String? = null): String {
         val sep = if ('?' in redirectUri) '&' else '?'
         val sb = StringBuilder(redirectUri)
             .append(sep)
@@ -990,12 +1373,36 @@ object PublicOAuth {
         if (!state.isNullOrEmpty()) {
             sb.append("&state=").append(URLEncoder.encode(state, "UTF-8"))
         }
+        if (!issuer.isNullOrBlank()) {
+            sb.append("&iss=").append(URLEncoder.encode(issuer, "UTF-8"))
+        }
         return sb.toString()
     }
 
     // ── Token endpoint (authorization_code & rotating refresh_token) ───────
 
     fun handleToken(r: ApiServer.Req, base: String): ApiServer.Resp {
+        val now = nowMs()
+        val src = sourceBucket(r.headers["x-avs-public-src"])
+        val tokenLimited = synchronized(lock) {
+            val sq = tokenTimesBySource.getOrPut(src) { ArrayDeque() }
+            while (sq.isNotEmpty() && now - sq.first() >= TOKEN_WINDOW_MS) sq.removeFirst()
+            if (tokenTimesBySource.size > 500) {
+                tokenTimesBySource.entries.removeAll { (k, q) ->
+                    k != src && (q.isEmpty() || now - q.last() >= TOKEN_WINDOW_MS)
+                }
+            }
+            if (sq.size >= TOKEN_MAX_PER_MIN) {
+                true
+            } else {
+                sq.addLast(now)
+                false
+            }
+        }
+        if (tokenLimited) {
+            Audit.security("public_token_rate_limited", "src=$src limit=$TOKEN_MAX_PER_MIN/min")
+            return oauthError(429, "too_many_requests", "Token endpoint rate limit exceeded (max $TOKEN_MAX_PER_MIN per minute)")
+        }
         val form = HttpCore.parseForm(r.bodyText)
         fun f(k: String): String? = form[k]?.firstOrNull()?.takeIf { it.isNotBlank() }
         return when (f("grant_type")) {
@@ -1051,7 +1458,7 @@ object PublicOAuth {
         // Consume immediately (single-use even if validation fails).
         val rec = synchronized(lock) { authCodes.remove(codeHash) }
             ?: return oauthError(400, "invalid_grant", "Authorization code is invalid or already used")
-        if (now >= rec.expiresAt) {
+        if (monoAt(now) >= rec.expiresAt) {
             return oauthError(400, "invalid_grant", "Authorization code expired")
         }
         if (rec.clientId != clientId) {
@@ -1062,11 +1469,14 @@ object PublicOAuth {
         if (resource != null && !matchesResource(resource, expectedRes)) {
             return oauthError(400, "invalid_target", "resource mismatch")
         }
-        val tok = Tokens.byId(rec.tokenId)?.takeIf { it.publicOnly }
-            ?: return oauthError(400, "invalid_grant", "Client token was revoked")
 
         // The credential remembers the pairing's scope as its upper bound; what it may do now is [effectiveScope].
         val issuedScope = if (rec.grantedScope == "operate") "operate" else "look"
+        // Mint dedicated public Token & GrantRecord now that the client proved PKCE and exchanged the auth code.
+        val created = Tokens.createPublic(rec.clientName, issuedScope)
+        Tokens.setLevel(created.id, rec.level)
+        val tok = Tokens.byId(created.id) ?: created
+        val gid = "grant_" + randomHex(12)
         val grantedScope = effectiveScope(issuedScope, tok)
         val rawAccess = randomToken()
         val rawRefresh = randomToken()
@@ -1075,12 +1485,21 @@ object PublicOAuth {
 
         synchronized(lock) {
             pruneExpiredLocked(now)
+            grants[gid] = GrantRecord(
+                grantId = gid,
+                clientId = rec.clientId,
+                tokenId = tok.id,
+                issuedScope = issuedScope,
+                createdAt = now,
+                sourceDisplay = rec.sourceDisplay,
+            )
             accessTokens[accessHash] = AccessTokenRecord(
                 tokenId = tok.id,
                 clientId = rec.clientId,
                 expiresAt = now + ACCESS_TOKEN_TTL_MS,
                 resource = expectedRes,
                 scope = issuedScope,
+                grantId = gid,
             )
             knownTokenClients[accessHash] = rec.clientId
             refreshTokens[refreshHash] = RefreshTokenRecord(
@@ -1090,10 +1509,12 @@ object PublicOAuth {
                 resource = expectedRes,
                 scope = issuedScope,
                 retired = false,
+                grantId = gid,
             )
             saveLocked()
         }
-        Audit.security("public_token_issued", "client=${rec.clientId} token=${tok.id} scope=$grantedScope")
+        StrongConfirm.recordPublicPairingApproval(tok.id, "public:${rec.clientId}", issuedScope, rec.approvedBy)
+        Audit.security("public_token_issued", "client=${rec.clientId} grant=$gid token=${tok.id} scope=$grantedScope")
 
         return ApiServer.Resp.json(
             JSONObject()
@@ -1118,6 +1539,8 @@ object PublicOAuth {
 
         var reuseClientId: String? = null
         var reuseTokenId: String? = null
+        var reuseGrantId: String? = null
+        var graceRetryLog: String? = null
         var errorResp: ApiServer.Resp? = null
         var issued: JSONObject? = null
         var issuedLog: String? = null
@@ -1129,12 +1552,31 @@ object PublicOAuth {
                 return@synchronized
             }
             if (rec.retired) {
-                // 7.2: reuse of a rotated/retired refresh token revokes ALL tokens of this client.
-                revokeAllForClientLocked(rec.clientId)
+                val grace = refreshGrace[hash]
+                if (grace != null &&
+                    !grace.retried &&
+                    monoAt(now) < grace.expiresAt &&
+                    grace.clientId == clientId &&
+                    (resource == null || matchesResource(resource, grace.resource)) &&
+                    accessTokens.containsKey(grace.newAccessHash) &&
+                    refreshTokens[grace.newRefreshHash]?.retired == false &&
+                    Tokens.byId(grace.tokenId)?.publicOnly == true
+                ) {
+                    // Single idempotent retry within 30s when the rotated response may have been lost in transit
+                    // before the client ever used the new access/refresh token.
+                    grace.retried = true
+                    graceRetryLog = "client=${rec.clientId} grant=${rec.grantId} token=${rec.tokenId}"
+                    issued = JSONObject(grace.responseJson)
+                    return@synchronized
+                }
+                // 7.2: reuse of a rotated/retired refresh token revokes ALL tokens of THIS pairing grant
+                // without affecting independent pairings sharing the same CIMD client_id URL.
+                revokeAllForGrantLocked(rec.grantId, rec.tokenId)
                 saveLocked()
                 reuseClientId = rec.clientId
                 reuseTokenId = rec.tokenId
-                errorResp = oauthError(400, "invalid_grant", "Refresh token reuse detected; all client tokens revoked")
+                reuseGrantId = rec.grantId
+                errorResp = oauthError(400, "invalid_grant", "Refresh token reuse detected; all tokens for this grant revoked")
                 return@synchronized
             }
             // 7.8 #7: form client_id MUST match refresh token owner.
@@ -1142,7 +1584,7 @@ object PublicOAuth {
                 errorResp = oauthError(400, "invalid_grant", "client_id mismatch")
                 return@synchronized
             }
-            if (now >= rec.expiresAt) {
+            if (!liveWallToken(rec.expiresAt, now, REFRESH_TOKEN_TTL_MS)) {
                 refreshTokens.remove(hash)
                 saveLocked()
                 errorResp = oauthError(400, "invalid_grant", "Refresh token expired")
@@ -1155,49 +1597,68 @@ object PublicOAuth {
             }
             val tok = Tokens.byId(rec.tokenId)?.takeIf { it.publicOnly }
             if (tok == null) {
-                revokeAllForClientLocked(rec.clientId)
+                revokeAllForGrantLocked(rec.grantId, rec.tokenId)
                 saveLocked()
                 errorResp = oauthError(400, "invalid_grant", "Client token was revoked")
                 return@synchronized
             }
 
+            // Client proved possession of this refresh token: evict any prior grace entry that minted it.
+            refreshGrace.entries.removeAll { it.value.newRefreshHash == hash }
+
             // Rotate: mark old refresh token retired (keep hash until original expiry to detect reuse),
             // mint new access + refresh tokens WITHOUT modifying the Tokens entry (7.7).
             rec.retired = true
+            rec.retiredAt = now
             val currentScope = if (rec.scope == "operate") "operate" else "look" // the bound stays the pairing's
             val rawAccess = randomToken()
             val rawRefresh = randomToken()
             val newAccessHash = Tokens.sha256(rawAccess)
+            val newRefreshHash = Tokens.sha256(rawRefresh)
             accessTokens[newAccessHash] = AccessTokenRecord(
                 tokenId = tok.id,
                 clientId = rec.clientId,
                 expiresAt = now + ACCESS_TOKEN_TTL_MS,
                 resource = rec.resource,
                 scope = currentScope,
+                grantId = rec.grantId,
             )
             knownTokenClients[newAccessHash] = rec.clientId
-            refreshTokens[Tokens.sha256(rawRefresh)] = RefreshTokenRecord(
+            refreshTokens[newRefreshHash] = RefreshTokenRecord(
                 tokenId = tok.id,
                 clientId = rec.clientId,
                 expiresAt = now + REFRESH_TOKEN_TTL_MS,
                 resource = rec.resource,
                 scope = currentScope,
                 retired = false,
+                grantId = rec.grantId,
             )
-            pruneExpiredLocked(now)
-            saveLocked()
-            issuedLog = "client=${rec.clientId} token=${tok.id} scope=$currentScope"
-            issued = JSONObject()
+            val respObj = JSONObject()
                 .put("access_token", rawAccess)
                 .put("token_type", "Bearer")
                 .put("expires_in", ACCESS_TOKEN_TTL_MS / 1000L)
                 .put("refresh_token", rawRefresh)
                 .put("scope", effectiveScope(currentScope, tok))
+            refreshGrace[hash] = RefreshGraceEntry(
+                clientId = rec.clientId,
+                tokenId = tok.id,
+                grantId = rec.grantId,
+                resource = rec.resource,
+                newAccessHash = newAccessHash,
+                newRefreshHash = newRefreshHash,
+                responseJson = respObj.toString(),
+                expiresAt = monoAt(now) + REFRESH_GRACE_MS,
+            )
+            pruneExpiredLocked(now)
+            saveLocked()
+            issuedLog = "client=${rec.clientId} grant=${rec.grantId} token=${tok.id} scope=$currentScope"
+            issued = respObj
         }
 
         if (reuseClientId != null) {
-            Audit.security("public_refresh_reuse", "client=$reuseClientId token=$reuseTokenId")
+            Audit.security("public_refresh_reuse", "client=$reuseClientId grant=$reuseGrantId token=$reuseTokenId")
         }
+        graceRetryLog?.let { Audit.security("public_refresh_grace_retry", it) }
         errorResp?.let { return it }
         issuedLog?.let { Audit.security("public_token_refreshed", it) }
         return ApiServer.Resp.json(issued!!)
@@ -1207,10 +1668,7 @@ object PublicOAuth {
 
     /**
      * Verify a Bearer access token presented to `POST /mcp` on [PublicServer], returning
-     * either [AccessCheck.Valid] or [AccessCheck.Invalid] with `knownClientId` populated
-     * when the token belonged to a known client (expired, wrong resource, or revoked) so
-     * [PublicServer] can bucket known-client failures by `client_id` while isolating unknown
-     * Bearer tokens strictly to the source IP bucket (beta8 Section I).
+     * either [AccessCheck.Valid] or [AccessCheck.Invalid].
      */
     fun inspectAccessToken(rawToken: String?, expectedResource: String): AccessCheck {
         if (rawToken.isNullOrBlank()) return AccessCheck.Invalid(null)
@@ -1221,11 +1679,23 @@ object PublicOAuth {
             r to (r?.clientId ?: knownTokenClients[hash])
         }
         if (rec == null) return AccessCheck.Invalid(knownCid)
-        if (now >= rec.expiresAt) return AccessCheck.Invalid(rec.clientId)
+        if (!liveWallToken(rec.expiresAt, now, ACCESS_TOKEN_TTL_MS)) return AccessCheck.Invalid(rec.clientId)
         if (!matchesResource(rec.resource, expectedResource)) return AccessCheck.Invalid(rec.clientId)
         val tok = Tokens.byId(rec.tokenId)?.takeIf { it.publicOnly } ?: return AccessCheck.Invalid(rec.clientId)
-        return AccessCheck.Valid(AccessAuth(tok, rec.clientId, effectiveScope(rec.scope, tok)))
+        // Once the client successfully presents the newly rotated access token, close the grace window immediately.
+        synchronized(lock) {
+            refreshGrace.entries.removeAll { it.value.newAccessHash == hash }
+        }
+        return AccessCheck.Valid(AccessAuth(tok, rec.clientId, effectiveScope(rec.scope, tok), rec.grantId))
     }
+
+    /** Recheck the exact credential accepted at registration, without retaining a bearer or extending its lifetime. */
+    internal fun permitsDeferred(hash: String, t: Tokens.Token, client: String?, grant: String?, scope: String?): Boolean =
+        synchronized(lock) {
+            val rec = accessTokens[hash] ?: return@synchronized false
+            rec.tokenId == t.id && rec.grantId == grant && rec.clientId == client && liveWallToken(rec.expiresAt, nowMs(), ACCESS_TOKEN_TTL_MS) &&
+                effectiveScope(rec.scope, t) == scope
+        }
 
     /** Verify a Bearer access token presented to `POST /mcp` on [PublicServer]. */
     fun validateAccessToken(rawToken: String?, expectedResource: String): AccessAuth? =
@@ -1233,36 +1703,75 @@ object PublicOAuth {
 
     fun revokeAllForToken(tokenId: String) {
         synchronized(lock) {
-            val cids = clients.values.filter { it.tokenId == tokenId }.map { it.clientId }
-            var changed = accessTokens.entries.removeAll { it.value.tokenId == tokenId }
+            val affectedClientIds = HashSet<String>()
+            var changed = false
+            val gIt = grants.entries.iterator()
+            while (gIt.hasNext()) {
+                val g = gIt.next().value
+                if (g.tokenId == tokenId) {
+                    affectedClientIds += g.clientId
+                    gIt.remove()
+                    changed = true
+                }
+            }
+            if (accessTokens.entries.removeAll { it.value.tokenId == tokenId }) changed = true
             if (refreshTokens.entries.removeAll { it.value.tokenId == tokenId }) changed = true
-            if (authCodes.entries.removeAll { it.value.tokenId == tokenId }) changed = true
-            cids.forEach { cid ->
-                clients.remove(cid)
-                changed = true
+            refreshGrace.entries.removeAll { it.value.tokenId == tokenId }
+            // Remove legacy non-CIMD DCR client registration ONLY if no sibling grants remain;
+            // keep shared CIMD metadata intact so other installations sharing that client_id are unaffected.
+            clients.values.filter { it.tokenId == tokenId }.forEach { affectedClientIds += it.clientId }
+            affectedClientIds.forEach { cid ->
+                if (!CimdResolver.isCimdClientId(cid)) {
+                    val hasOtherGrants = grants.values.any { it.clientId == cid }
+                    if (!hasOtherGrants) {
+                        clients.remove(cid)
+                        changed = true
+                    } else if (clients[cid]?.tokenId == tokenId) {
+                        clients[cid]?.tokenId = null
+                        changed = true
+                    }
+                }
             }
             if (changed) saveLocked()
         }
     }
 
-    private fun revokeAllForClientLocked(clientId: String) {
-        accessTokens.entries.removeAll { it.value.clientId == clientId }
-        refreshTokens.entries.removeAll { it.value.clientId == clientId }
-        authCodes.entries.removeAll { it.value.clientId == clientId }
+    private fun revokeAllForGrantLocked(grantId: String, tokenId: String) {
+        grants.entries.removeAll { it.key == grantId || it.value.tokenId == tokenId }
+        accessTokens.entries.removeAll { it.value.grantId == grantId || it.value.tokenId == tokenId }
+        refreshTokens.entries.removeAll { it.value.grantId == grantId || it.value.tokenId == tokenId }
+        refreshGrace.entries.removeAll { it.value.grantId == grantId || it.value.tokenId == tokenId }
     }
 
     fun revokeAll() {
         synchronized(lock) {
             clients.clear()
+            grants.clear()
             accessTokens.clear()
             refreshTokens.clear()
+            refreshGrace.clear()
             authCodes.clear()
             pairings.clear()
             saveLocked()
         }
     }
 
-    fun activeClientCount(): Int = synchronized(lock) { clients.values.count { it.tokenId != null } }
+    fun activeClientCount(): Int = synchronized(lock) {
+        val ids = HashSet<String>()
+        grants.values.forEach { ids += it.tokenId }
+        clients.values.forEach { c -> c.tokenId?.let { ids += it } }
+        ids.size
+    }
+
+    internal fun registeredClient(clientId: String): RegisteredClient? = synchronized(lock) { clients[clientId] }
+
+    internal fun listClients(): List<RegisteredClient> = synchronized(lock) { clients.values.toList() }
+
+    internal fun grantsForClient(clientId: String): List<GrantRecord> = synchronized(lock) {
+        grants.values.filter { it.clientId == clientId }
+    }
+
+    internal fun grantById(grantId: String): GrantRecord? = synchronized(lock) { grants[grantId] }
 
     // ── Pairing HTML page ──────────────────────────────────────────────────
 
@@ -1308,7 +1817,7 @@ h1{font-size:20px;margin:0 0 8px}
   <p class="sub">Please confirm in Agent-VScreen on your phone and verify this pairing code matches.</p>
   <div class="code">$safeCode</div>
   <div class="meta">
-    <div><strong>Client:</strong> $safeName</div>
+    <div><strong>Client (self-reported):</strong> $safeName</div>
     <div><strong>Redirect host:</strong> $safeHost</div>
   </div>
   <div id="st" class="status">等待手机确认… / Waiting for phone confirmation…</div>
@@ -1367,6 +1876,17 @@ h1{font-size:20px;margin:0 0 8px}
 </html>"""
     }
 
+    private fun cimdErrorPage(clientId: String, err: CimdResolver.Result.Error): ApiServer.Resp {
+        val metaHost = runCatching { URI(clientId).host }.getOrNull().orEmpty()
+        val reason = if (err.redirectHost != null) {
+            tr(S.public_oauth_cimd_redirected, metaHost, err.redirectHost)
+        } else {
+            tr(S.public_oauth_cimd_failed, metaHost, err.description)
+        }
+        val msg = reason + " " + tr(S.public_oauth_cimd_retry_with_dcr)
+        return ApiServer.Resp.html(errorPageHtml(tr(S.public_oauth_cimd_title), msg), err.httpStatus)
+    }
+
     private fun errorPageHtml(title: String, msg: String): String = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Agent-VScreen</title>
@@ -1376,19 +1896,28 @@ h1{font-size:20px;margin:0 0 8px}
     internal fun resetForTests(file: File? = null) {
         synchronized(lock) {
             clients.clear()
+            grants.clear()
             accessTokens.clear()
             refreshTokens.clear()
+            refreshGrace.clear()
             authCodes.clear()
             pairings.clear()
             knownTokenClients.clear()
             registerTimesGlobal.clear()
             registerTimesBySource.clear()
+            tokenTimesBySource.clear()
             deniesBySource.clear()
             denyCooldownBySource.clear()
             storageFile = file
-            clock = { System.currentTimeMillis() }
+            clock = wallClock
             clockOffsetMs = 0L
             deviceSecureCheck = { true }
+            pairingAllowedCheck = { com.kilon.agentvscreen.host.PublicAccess.isPairingAllowed(nowMs()) }
+            onPairingApprovedHook = {
+                if (com.kilon.agentvscreen.host.PublicAccess.strictPairingWindow) {
+                    com.kilon.agentvscreen.host.PublicAccess.closePairingWindow()
+                }
+            }
             pairingPresenterOverride = null
         }
     }

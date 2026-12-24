@@ -1,5 +1,7 @@
 package com.kilon.agentvscreen.cmd
 
+import com.kilon.agentvscreen.core.Clock
+import com.kilon.agentvscreen.S
 import com.kilon.agentvscreen.I18n
 import com.kilon.agentvscreen.core.BackgroundOperation.ActionError
 import com.kilon.agentvscreen.tr
@@ -14,85 +16,111 @@ import java.util.concurrent.Executors
  * 2-minute HTTP request, which proxies and agent tool timeouts cut, leaving the phone working for nobody.
  */
 internal object Tasks {
-    class Task(val id: String, val session: String, val owner: String, val line: String, val call: Call) {
-        val startedAt = System.currentTimeMillis()
+    class Task(val id: String, val session: String, val owner: String, val line: String, val call: Call, override val run: RunBook.Run) : RunBook.Handle {
+        override val retention = RunBook.Retention(run, RunBook.Policy.ASYNC)
+        val startedAt = Clock.wallMs() // MCP descriptor
+        private val startedMonoAt = Clock.monoMs()
         @Volatile var result: NativeOffloadResult? = null
-        @Volatile var endedAt = 0L
+        @Volatile var endedAt = 0L // MCP descriptor
+            private set
+        @Volatile private var endedMonoAt: Long? = null
+        internal fun markEnded(finished: NativeOffloadResult? = null) {
+            endedAt = Clock.wallMs()
+            endedMonoAt = Clock.monoMs()
+            if (finished != null) result = finished
+            retention.complete()
+        }
+        internal fun expired(now: Long): Boolean = result != null && retention.expired(now)
+        internal fun elapsedMs(): Long = (endedMonoAt ?: Clock.monoMs()) - startedMonoAt
         val lock = Object()
         val state: String get() = when { result == null -> if (call.cancelled) "cancelling" else "running"; call.cancelled && result?.code == "CANCELLED" -> "cancelled"; else -> "done" }
     }
 
-    private const val KEEP_MS = 30 * 60_000L
-    private const val MAX_RUNNING = 4
-    private val tasks = LinkedHashMap<String, Task>()
+    private val tasks = RunBook.Space<Task>(RunBook.Policy.ASYNC)
     private val pool = Executors.newCachedThreadPool { r -> Thread(r, "vscreen-task").apply { isDaemon = true } }
-    private var seq = 0
+    private val seq = java.util.concurrent.atomic.AtomicInteger()
 
-    private fun prune() {
-        val now = System.currentTimeMillis()
-        tasks.values.removeAll { it.result != null && now - it.endedAt > KEEP_MS }
-    }
-
-    fun start(h: VScreenOffloadHandler, sid: String, sub: String, argv: List<String>): NativeOffloadResult {
-        val parent = Call.current()
-        val t = synchronized(tasks) {
-            if (com.kilon.agentvscreen.host.ThermalGuard.locked) throw ActionError("THERMAL_STOP", com.kilon.agentvscreen.host.ThermalGuard.reason())
-            prune()
-            if (tasks.values.count { it.result == null } >= MAX_RUNNING) throw ActionError("BUSY", tr("已经有 $MAX_RUNNING 个任务在运行：task 看列表，等一个做完或 task cancel", "$MAX_RUNNING tasks are already running: task lists them; wait for one or task cancel"))
-            val id = "t" + (++seq) + "-" + java.lang.Long.toString((Math.random() * 46656).toLong(), 36)
-            val c = Call(sid, parent?.tokenId ?: "main", parent?.tokenName ?: "main", parent?.scopes ?: setOf("look", "operate", "system"), parent?.peer, parent?.requestId, parent?.lang, parent?.trustUntil ?: 0L, parent?.via ?: com.kilon.agentvscreen.api.Abilities.Via.CLI, parent?.source ?: Call.Source.LOCAL)
-            c.taskId = id
-            // 1.4.2-beta6: a task plans with what its caller saw, so it keeps the epoch the request arrived in.
-            parent?.let { c.epoch = it.epoch }
-            Task(id, sid, c.tokenId, com.kilon.agentvscreen.host.Audit.redact(argv).take(120), c).also { tasks[id] = it }
-        }
+    fun start(h: VScreenOffloadHandler, sid: String, sub: String, argv: List<String>, parent: Call? = Call.current()): NativeOffloadResult {
+        if (com.kilon.agentvscreen.host.ThermalGuard.locked) com.kilon.agentvscreen.host.ThermalGuard.throwStopped()
+        val id = "t" + seq.incrementAndGet() + "-" + java.lang.Long.toString((Math.random() * 46656).toLong(), 36)
+        val origin = parent ?: Call(sid)
+        val receipt = origin.runReceipt ?: RunBook.Run(origin.tokenId, origin.runOwner, sid, sub, false)
+        val caller = origin.taskCaller(sid, receipt, id)
+        val line = com.kilon.agentvscreen.host.Audit.redact(argv).take(120)
+        val t = tasks.admit(id) {
+            // Share the registration lock with heat cancellation so no worker starts after the stop sweep.
+            if (com.kilon.agentvscreen.host.ThermalGuard.locked) com.kilon.agentvscreen.host.ThermalGuard.throwStopped()
+            Task(id, sid, caller.tokenId, line, caller, receipt)
+        }.handle
+            ?: throw ActionError("BUSY", tr(S.tasks_tasks_are_already_running_task, RunBook.ASYNC_ACTIVE_LIMIT))
         // 1.3: a task is part of its session's turn for as long as it runs. Before, only the request that started it
         // counted, so after the quiet minutes the turn ended (screen paused, takeover dropped) under a task still working.
-        com.kilon.agentvscreen.api.Turns.begin(sid)
+        val turn = com.kilon.agentvscreen.api.Turns.begin(sid)
         val run = I18n.carry {
-            try { Call.with(t.call) { h.handle(NativeOffloadRequest(listOf("vscreen") + argv, sid)) } }
-            finally { com.kilon.agentvscreen.api.Turns.end(sid) }
+            try { h.handleAs(NativeOffloadRequest(listOf("vscreen") + argv, sid), caller) }
+            finally { com.kilon.agentvscreen.api.Turns.endCommand(turn) }
         }
         pool.execute {
+            t.run.begin()
             val r = try { run() } catch (e: Throwable) { h.err("INTERNAL_ERROR", "${e.javaClass.simpleName}: ${e.message}") }
-            // prune() treats a published result as finished and reads its timestamp.
-            t.endedAt = System.currentTimeMillis()
-            t.result = r
-            synchronized(t.lock) { t.lock.notifyAll() }
+            t.run.finish(r.codeOrDefault, r.exitCode == 0, r.data)
+            synchronized(t.lock) {
+                t.markEnded(r)
+                t.lock.notifyAll()
+            }
         }
         val data = JSONObject().put("task", t.id).put("state", "running")
-        return NativeOffloadResult(0, tr("任务 ${t.id} 已开始（$sub）。取结果：vscreen task ${t.id} --wait 60s；取消：vscreen task cancel ${t.id}", "Task ${t.id} started ($sub). Result: vscreen task ${t.id} --wait 60s; cancel: vscreen task cancel ${t.id}") + "\n", "TASK_STARTED", data)
+        return NativeOffloadResult(0, tr(S.tasks_task_started_result_vscreen_task, t.id, sub) + "\n", "TASK_STARTED", data)
     }
 
-    private fun mine(t: Task, sid: String): Boolean = t.owner == (Call.current()?.tokenId ?: "main") && (t.session == sid || Call.current() == null)
+    internal fun findForToken(tokenId: String, id: String, owner: String = tokenId): Task? =
+        tasks[id]?.takeIf { it.owner == tokenId && it.run.owner == owner }
+
+    internal fun listForToken(tokenId: String, owner: String = tokenId): List<Task> =
+        tasks.values.filter { it.owner == tokenId && it.run.owner == owner }
+
+    internal fun cancelForToken(tokenId: String, id: String, owner: String = tokenId): Task? =
+        findForToken(tokenId, id, owner)?.also { it.retention.cancel() }
+
+    private fun mine(t: Task, sid: String): Boolean = t.owner == (Call.current()?.tokenId ?: "main") && t.run.owner == (Call.current()?.runOwner ?: "main") && (t.session == sid || Call.current() == null)
 
     fun command(sid: String, args: OffloadArgs): NativeOffloadResult {
         val p = args.positional
+        if (p == listOf("runs")) {
+            val caller = Call.current()
+            val rows = RunBook.list(caller?.tokenId ?: "main", caller?.runOwner ?: "main", sid).map { it.json() }
+            val arr = JSONArray(rows)
+            return NativeOffloadResult(0, rows.joinToString("\n") { "${it.getString("id")}  ${it.getString("command")}  ${it.getString("state")}" } + "\n",
+                "OK", JSONObject().put("runs", arr))
+        }
         if (p.isEmpty()) {
-            val list = synchronized(tasks) { prune(); tasks.values.filter { mine(it, sid) }.toList() }
-            if (list.isEmpty()) return NativeOffloadResult(0, tr("没有任务。launch / act / collect 加 --async 会成为任务", "No tasks. launch / act / collect with --async become tasks") + "\n", "OK", JSONObject().put("tasks", JSONArray()))
-            val now = System.currentTimeMillis()
-            return NativeOffloadResult(0, list.joinToString("\n") { "${it.id}  ${it.state}  ${(((if (it.result == null) now else it.endedAt) - it.startedAt) / 1000)}s  [${it.session}] ${it.line}" } + "\n", "OK",
+            val list = tasks.values.filter { mine(it, sid) }
+            if (list.isEmpty()) return NativeOffloadResult(0, tr(S.tasks_no_tasks_launch_act_collect) + "\n", "OK", JSONObject().put("tasks", JSONArray()))
+            return NativeOffloadResult(0, list.joinToString("\n") { "${it.id}  ${it.state}  ${(it.elapsedMs() / 1000)}s  [${it.session}] ${it.line}" } + "\n", "OK",
                 JSONObject().put("tasks", JSONArray(list.map { JSONObject().put("task", it.id).put("state", it.state).put("session", it.session).put("command", it.line) })))
         }
         if (p[0].equals("recap", ignoreCase = true)) return recap(sid)
         val cancel = p[0] == "cancel"
-        val id = (if (cancel) p.getOrNull(1) else p[0]) ?: throw ActionError("INVALID_ARGS", tr("task cancel <任务号>", "task cancel <task id>"))
-        val t = synchronized(tasks) { tasks[id] }?.takeIf { mine(it, sid) } ?: throw ActionError("NOT_FOUND", tr("没有任务 $id（结果只保留 30 分钟）：task 看列表", "No task $id (results are kept for 30 minutes): task lists them"))
+        val id = (if (cancel) p.getOrNull(1) else p[0]) ?: throw ActionError("INVALID_ARGS", tr(S.tasks_task_cancel_task_id))
+        val t = tasks[id]?.takeIf { mine(it, sid) } ?: throw ActionError("TASK_NOT_FOUND", tr(S.tasks_no_task_results_are_kept, id))
         if (cancel) {
-            if (t.result == null) t.call.cancelled = true
-            return NativeOffloadResult(0, (if (t.result == null) tr("已要求任务 $id 停下：它会在当前这一步之后停。task $id 看它停在哪", "Task $id was asked to stop: it stops after its current step. task $id shows where it stopped") else tr("任务 $id 已经结束了（不一定成功），没有可取消的：task $id 看它的结果", "Task $id has already ended (not necessarily successfully), nothing to cancel: task $id shows its result")) + "\n", "OK", JSONObject().put("task", id).put("state", t.state))
+            val asked = t.retention.cancel()
+            return NativeOffloadResult(0, (if (asked) tr(S.tasks_task_was_asked_to_stop, id) else tr(S.tasks_task_has_already_ended_not, id)) + "\n", "OK", JSONObject().put("task", id).put("state", t.state))
         }
         val wait = boundedMs("wait", args.getLong("wait") ?: 0L, 0L, WAIT_MAX_MS)
-        val until = System.currentTimeMillis() + wait
+        val budget = Clock.Wait(wait)
         synchronized(t.lock) {
-            while (t.result == null && System.currentTimeMillis() < until && Call.current()?.cancelled != true) t.lock.wait(250)
+            while (t.result == null && Call.current()?.cancelled != true) {
+                val left = budget.remainingMs(250)
+                if (left == 0L) break
+                t.lock.wait(left)
+            }
         }
-        val r = t.result ?: return NativeOffloadResult(0, tr("任务 $id 还在运行（${(System.currentTimeMillis() - t.startedAt) / 1000}s）", "Task $id is still running (${(System.currentTimeMillis() - t.startedAt) / 1000}s)") +
-            (t.call.lastProgress?.let { tr("。最近完成的一步：$it", ". Last finished step: $it") } ?: "") + tr("。task $id --wait 2m 再等（一次最长 2m）", ". task $id --wait 2m waits again (at most 2m per call)") + "\n", "TASK_RUNNING",
+        val r = t.result ?: return NativeOffloadResult(0, tr(S.tasks_task_is_still_running_s, id, t.elapsedMs() / 1000) +
+            (t.call.lastProgress?.let { tr(S.tasks_last_finished_step, it) } ?: "") + tr(S.tasks_task_wait_2m_waits_again, id) + "\n", "TASK_RUNNING",
             JSONObject().put("task", id).put("state", t.state).put("last_step", t.call.lastProgress ?: JSONObject.NULL))
         // The task's own result, as if the command had been called directly.
-        return r.copy(data = (r.data ?: JSONObject()).put("task", id).put("state", t.state))
+        return r.copy(data = JSONObject().also { out -> r.data?.let { d -> for (k in d.keys()) out.put(k,d.get(k)) } }.put("task", id).put("state", t.state))
     }
 
     /** 2.0.0-beta3 (3.8): summarize this session's path from TaskLog + PageBook only (no screen read, <= 600 chars). */
@@ -165,7 +193,7 @@ internal object Tasks {
         entries: List<com.kilon.agentvscreen.core.TaskLog.RecapStep>,
     ): String {
         val pageCount = maxOf(cards.size, entries.mapNotNull { it.pageId }.distinct().size)
-        val header = tr("本会话 $turns 轮，经过 $pageCount 个页面", "Session: $turns turns, $pageCount pages visited")
+        val header = tr(S.tasks_session_turns_pages_visited, turns, pageCount)
 
         // Build path tokens: alternating page nodes and step tokens.
         data class Tok(val text: String, val isStep: Boolean)
@@ -177,29 +205,26 @@ internal object Tasks {
                 toks += Tok(label, isStep = true)
             }
             if (e.pageId != null && e.pageId != lastPageId) {
-                val p = listOfNotNull(e.pageId, e.pageTitle?.take(16)?.takeIf { it.isNotBlank() }).joinToString(" ")
+                val p = listOfNotNull(e.pageId, e.pageTitle?.let { ScreenText.clean(it, maxLen = 16) }?.takeIf { it.isNotBlank() }).joinToString(" ")
                 toks += Tok(p, isStep = false)
                 lastPageId = e.pageId
             }
         }
         if (toks.isEmpty() && current != null) {
-            toks += Tok("P${current.id} ${current.title}".trim(), isStep = false)
+            toks += Tok("P${current.id} ${ScreenText.clean(current.title, maxLen = 16)}".trim(), isStep = false)
         }
 
         val nowLine = if (current != null) {
             val clickables = current.els
                 .filter { (it.clickable || it.editable) && !it.placeholder && it.text.isNotBlank() }
-                .map { it.text.take(16) }
+                .map { ScreenText.quote(it.text, maxLen = 16) }
                 .distinct()
-                .ifEmpty { current.els.filter { !it.placeholder && it.text.isNotBlank() }.map { it.text.take(16) }.distinct() }
+                .ifEmpty { current.els.filter { !it.placeholder && it.text.isNotBlank() }.map { ScreenText.quote(it.text, maxLen = 16) }.distinct() }
                 .take(RECAP_MAX_CLICKABLES)
-            if (clickables.isEmpty()) tr("现在 P${current.id}。", "Now P${current.id}.")
-            else tr(
-                "现在 P${current.id}。P${current.id} 上可点：${clickables.joinToString("、")}",
-                "Now P${current.id}. Tappable on P${current.id}: ${clickables.joinToString(", ")}",
-            )
+            if (clickables.isEmpty()) tr(S.tasks_now_p, current.id)
+            else tr(S.tasks_now_p_tappable_on_p, current.id, clickables.joinToString("、"), clickables.joinToString(", "))
         } else {
-            tr("还没有页面记录。", "No pages visited yet.")
+            tr(S.tasks_no_pages_visited_yet)
         }
 
         val totalSteps = toks.count { it.isStep }
@@ -220,7 +245,7 @@ internal object Tasks {
             }
             val dropped = totalSteps - keepSteps
             val tail = toks.subList(cutIdx, toks.size).joinToString(" → ") { it.text }
-            val prefix = tr("…前 $dropped 步", "...$dropped earlier steps")
+            val prefix = tr(S.tasks_earlier_steps, dropped)
             return if (tail.isEmpty()) prefix else "$prefix → $tail"
         }
 
@@ -250,7 +275,7 @@ internal object Tasks {
     private const val RECAP_MAX_CLICKABLES = 8
 
     /** For status / diag: running tasks, without their arguments. */
-    internal fun cancelForHeat() = synchronized(tasks) { tasks.values.filter { it.result == null }.forEach { it.call.cancelled = true } }
+    internal fun cancelForHeat() = tasks.values.forEach { it.retention.cancel() }
 
-    fun running(): Int = synchronized(tasks) { tasks.values.count { it.result == null } }
+    fun running(): Int = tasks.values.count { it.retention.isLive() }
 }

@@ -1,5 +1,10 @@
 package com.kilon.agentvscreen.ui
 
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CropFree
+import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Download
+import com.kilon.agentvscreen.S
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,7 +27,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.preference.RadioButtonPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -44,15 +48,15 @@ fun DetectorPreference() {
     val accepted = remember(tick) { VScreenDetector.licenseAccepted(ctx) }
     val on = remember(tick) { VScreenDetector.active(ctx) }
     ArrowPreference(
-        title = tr("无字图标识别", "Textless icon finder"),
-        summary = tr("识别没有文字标签的按钮和图标", "Finds buttons and icons without text labels"),
+        title = tr(S.detector_icon_without_text_detection),
+        startAction = { SettingsIconBadge(Icons.Outlined.CropFree) },
         endActions = {
             Value(
                 when {
-                    inst == null -> tr("不可用", "Unavailable")
-                    !accepted -> tr("未开启", "Not on")
-                    on -> tr("已开启", "On")
-                    else -> tr("已关闭", "Off")
+                    inst == null -> tr(S.detector_unavailable)
+                    !accepted -> tr(S.detector_not_on)
+                    on -> tr(S.connect_on)
+                    else -> tr(S.automation_off)
                 },
             )
         },
@@ -71,33 +75,25 @@ fun DetectorPreference() {
             val err = withContext(Dispatchers.IO) {
                 runCatching {
                     val (offers, errors) = DetectorModels.fetchOffers()
-                    if (offers.isEmpty()) error(tr("所有下载源都连不上：", "No download source answered: ") + errors.joinToString("; "))
+                    if (offers.isEmpty()) error(tr(S.detector_no_download_source_answered) + errors.joinToString("; "))
                     val pick = offers.filter { it.sha256 != inst.sha256 }.maxByOrNull { it.bytes }
-                        ?: error(tr("还没有更大的模型", "No larger model yet"))
+                        ?: error(tr(S.detector_no_larger_model_yet))
                     DetectorModels.install(ctx, pick) { got, total -> pct = (got * 100 / maxOf(1L, total)).toInt() }
                 }.exceptionOrNull()
             }
             busy = false; pct = -1; tick++
-            note = err?.let { tr("没装上：", "Not installed: ") + (it.message ?: it.javaClass.simpleName) }
+            note = err?.let { tr(S.detector_not_installed) + (it.message ?: it.javaClass.simpleName) }
         }
     }
 
     GlassDialog(
         onDismissRequest = { if (!busy) open = false },
-        title = { DialogTitle(tr("无字图标识别", "Textless icon finder")) },
+        title = { DialogTitle(tr(S.detector_icon_without_text_detection)) },
         text = {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    tr(
-                        "在本机找出图标、×、开关这类没有文字的可点目标，agent 的元素列表里会多出“（无文字\u00A0图标）”，可以直接 tap #编号。",
-                        "Finds tappable items without words (icons, ×, switches) on this phone; the agent's element list gains \"(no\u00A0text\u00A0icon)\" entries it can tap by #number.",
-                    ),
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp,
-                    color = small,
-                )
                 if (!accepted) {
-                    Text(tr("许可说明：", "License: ") + VScreenDetector.licenseNote(), fontSize = 13.sp, lineHeight = 19.sp)
+                    Text(tr(S.detector_finds_tappable_items_without_words), fontSize = 13.sp, lineHeight = 19.sp, color = small)
+                    Text(tr(S.detector_license) + VScreenDetector.licenseNote(), fontSize = 13.sp, lineHeight = 19.sp)
                 } else if (inst != null) {
                     SwitchPreference(
                         checked = on,
@@ -107,10 +103,12 @@ fun DetectorPreference() {
                                 tick++
                             }
                         },
-                        title = tr("开启无字图标识别", "Enable icon finder"),
+                        title = tr(S.detector_enable_icon_finder),
+                        startAction = { SettingsIconBadge(Icons.Outlined.CropFree) },
                     )
-                    RadioButtonPreference(
-                        title = tr("内置小模型", "Built-in small model"),
+                    SelectRow(
+                        title = tr(S.detector_built_in_small_model),
+                        icon = Icons.Outlined.Memory,
                         selected = inst.builtIn,
                         onClick = {
                             if (!busy && !inst.builtIn) {
@@ -120,29 +118,34 @@ fun DetectorPreference() {
                             }
                         },
                     )
-                    RadioButtonPreference(
-                        title = tr("大模型（约 40 MB，更慢，需下载）", "Large model (~40 MB, slower, download)"),
+                    SelectRow(
+                        title = tr(S.detector_large_model_40_mb_slower),
+                        icon = Icons.Outlined.Download,
                         selected = !inst.builtIn,
                         onClick = { if (!busy && inst.builtIn) downloadLarge() },
                     )
                 }
-                if (pct >= 0) Text(tr("下载中 $pct%", "Downloading $pct%"), fontSize = 13.sp, color = MiuixTheme.colorScheme.primary)
-                note?.let { Text(it, fontSize = 12.sp, color = Palette.stopped) }
+                if (pct >= 0) Text(tr(S.detector_downloading, pct), fontSize = 13.sp, color = MiuixTheme.colorScheme.primary)
+                note?.let { error ->
+                    var expanded by remember(error) { mutableStateOf(false) }
+                    LinkButton(onClick = { expanded = !expanded }) { Text(tr(S.detector_download_failed), color = Palette.stopped) }
+                    if (expanded) Note(error)
+                }
             }
         },
         confirmButton = {
             if (!accepted && inst != null) {
                 LinkButton(onClick = { VScreenDetector.acceptLicense(ctx); tick++ }) {
-                    Text(tr("已了解，开启", "I understand, turn on"))
+                    Text(tr(S.detector_i_understand_turn_on))
                 }
             } else {
                 LinkButton(enabled = !busy, onClick = { open = false }) {
-                    Text(tr("完成", "Done"))
+                    Text(tr(S.connect_done))
                 }
             }
         },
         dismissButton = if (!accepted && inst != null) {
-            { LinkButton(enabled = !busy, onClick = { open = false }) { Text(tr("暂不", "Not now")) } }
+            { LinkButton(enabled = !busy, onClick = { open = false }) { Text(tr(S.detector_not_now)) } }
         } else null,
     )
 }

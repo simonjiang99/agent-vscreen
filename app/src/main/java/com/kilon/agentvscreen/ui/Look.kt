@@ -1,5 +1,6 @@
 package com.kilon.agentvscreen.ui
 
+import com.kilon.agentvscreen.S
 import com.kilon.agentvscreen.tr
 
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -39,7 +40,10 @@ enum class Mode { ACTING, STANDBY, IDLE, TAKEOVER, STOPPED }
 fun modeOf(s: BackgroundOperation.State): Mode = when (com.kilon.agentvscreen.core.ScreenPhase.of(s, null)) {
     com.kilon.agentvscreen.core.ScreenPhase.STOPPED -> Mode.STOPPED
     com.kilon.agentvscreen.core.ScreenPhase.TAKEN_OVER -> Mode.TAKEOVER
-    com.kilon.agentvscreen.core.ScreenPhase.IDLE, com.kilon.agentvscreen.core.ScreenPhase.PARKED -> Mode.IDLE
+    com.kilon.agentvscreen.core.ScreenPhase.OFFLINE,
+    com.kilon.agentvscreen.core.ScreenPhase.NO_SCREEN,
+    com.kilon.agentvscreen.core.ScreenPhase.IDLE,
+    com.kilon.agentvscreen.core.ScreenPhase.PARKED -> Mode.IDLE
     else -> if (s.operating) Mode.ACTING else Mode.STANDBY
 }
 
@@ -66,8 +70,8 @@ object Palette {
     }
 
     fun word(m: Mode): String = when (m) {
-        Mode.ACTING -> tr("AI 操作中", "AI working"); Mode.STANDBY -> tr("AI 待命", "AI on standby"); Mode.IDLE -> tr("空闲", "Idle")
-        Mode.TAKEOVER -> tr("你在操作", "You're in control"); Mode.STOPPED -> tr("已停止 AI", "AI stopped")
+        Mode.ACTING -> tr(S.look_agent_working); Mode.STANDBY -> tr(S.look_agent_standby); Mode.IDLE -> tr(S.look_idle)
+        Mode.TAKEOVER -> tr(S.look_you_are_in_control); Mode.STOPPED -> tr(S.look_agent_stopped)
     }
 }
 

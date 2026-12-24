@@ -1,5 +1,6 @@
 package com.kilon.agentvscreen.api
 
+import com.kilon.agentvscreen.S
 import android.util.Base64
 import com.kilon.agentvscreen.BuildConfig
 import com.kilon.agentvscreen.cmd.CommandSpec
@@ -11,46 +12,37 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Model Context Protocol over streamable HTTP.
- *
- * 1.2:
- *  - Typed tools. Besides `vscreen` (one command line, as before) every command is its own tool
- *    (`vscreen_act`, `vscreen_launch`, …) whose input schema comes from the command table: the model fills fields
- *    instead of composing a shell line and escaping quotes.
- *  - Structured results. `structuredContent` carries the typed result (outcome, steps, screen with elements, notes);
- *    `isError` follows the result code, not a search of the text.
- *  - Progress. When the caller sends a progress token and accepts an event stream, each finished step is sent as a
- *    progress notification while a long stretch runs, so the caller's timeout does not fire on a working phone.
- *  - Cancellation: closing the request's connection stops the stretch before its next step.
+ * Dual-stack Model Context Protocol over Streamable HTTP:
+ *  - Modern stateless `2026-07-28` (`server/discover`, SEP-2243 headers, `io.modelcontextprotocol/tasks`, chunked SSE)
+ *    handled by [McpModern] / [McpProtocol] / [McpTasks].
+ *  - Legacy `initialize`-based revisions (`2025-06-18`, `2025-03-26`, `2024-11-05`) kept compatible in full here.
  */
 internal object Mcp {
-    private val VERSIONS = listOf("2025-06-18", "2025-03-26", "2024-11-05")
+    private val VERSIONS = McpProtocol.LEGACY_VERSIONS
     private const val PREFIX = "vscreen_"
 
     private fun lineTool() = JSONObject()
         .put("name", "vscreen")
-        .put("description", tr("在看不见的副屏里操作手机上的应用（不占用户主屏）。参数 command 是一条 vscreen 命令行，例如 " +
-            "`launch 设置`、`act \"tap 搜索; type 耳机; key enter until text:综合\"`、`act`（看一眼）、`help act`、`help codes`。" +
-            "也可以用按命令分开的工具（vscreen_act、vscreen_launch …），参数是字段，不用拼命令行。\n\n",
-            "Operates apps on the phone on an invisible second screen (the user's screen is not used). The command parameter is one vscreen command line, e.g. " +
-            "`launch Settings`, `act \"tap Search; type headphones; key enter until text:Results\"`, `act` (look), `help act`, `help codes`. " +
-            "The per-command tools (vscreen_act, vscreen_launch …) take fields instead of a command line.\n\n") + AgentGuide.loop())
-        .put("inputSchema", JSONObject().put("type", "object")
+        .put("description", tr(S.mcp_operates_apps_on_the_phone) + AgentGuide.loop())
+        .put("inputSchema", JSONObject()
+            .put("\$schema", "https://json-schema.org/draft/2020-12/schema")
+            .put("type", "object")
             .put("properties", JSONObject()
-                .put("command", JSONObject().put("type", "string").put("description", tr("vscreen 后面的部分，如 act \"tap 搜索; type 耳机\"", "What follows vscreen, e.g. act \"tap Search; type headphones\"")))
-                .put("session", JSONObject().put("type", "string").put("description", tr("可选：会话名（副屏同一时间属于一个会话）", "Optional: session name (the screen belongs to one session at a time)"))))
+                .put("command", JSONObject().put("type", "string").put("description", tr(S.mcp_what_follows_vscreen_e_g)))
+                .put("session", JSONObject().put("type", "string").put("description", tr(S.mcp_optional_session_name_the_screen))))
             .put("required", JSONArray().put("command")))
+        .put("annotations", McpProtocol.lineToolAnnotations())
 
     internal fun toolsList(): JSONArray = JSONArray(listOf(lineTool()) + typedTools())
 
     private fun typedTools(): List<JSONObject> = CommandSpec.commands.filterNot { it.hidden }.map { c ->
         JSONObject().put("name", PREFIX + c.name)
-            .put("description", c.description)
+            .put("description", c.toolDescription)
             .put("inputSchema", CommandSpec.inputSchema(c))
-            .put("annotations", JSONObject().put("readOnlyHint", c.readOnly))
+            .put("annotations", McpProtocol.toolAnnotations(c))
     }
 
-    /** 2.0.0-beta7 (7.8 #3): shared pre-auth check for /mcp used by both ApiServer and PublicServer. */
+    /** Shared pre-auth check for /mcp used by both ApiServer and PublicServer. */
     fun preAuthCheck(r: ApiServer.Req): ApiServer.Resp? =
         if (r.path == "/mcp" && r.method != "POST") {
             ApiServer.Resp(405, "text/plain; charset=utf-8", "MCP: POST JSON-RPC".toByteArray(), mapOf("Allow" to "POST"))
@@ -58,10 +50,32 @@ internal object Mcp {
             null
         }
 
+    /** Expose modern request detection for protocol tests. */
+    internal fun isModern2026Request(r: ApiServer.Req, msg: JSONObject?): Boolean =
+        McpProtocol.isModernRequest(r, msg)
+
+    internal fun resolveToolArgv(p: JSONObject): List<String>? {
+        val name = p.optString("name")
+        val a = p.optJSONObject("arguments") ?: JSONObject()
+        return when {
+            name == "vscreen" -> ApiServer.splitCommand(a.optString("command").trim())
+            name.startsWith(PREFIX) -> {
+                val c = CommandSpec.of(name.removePrefix(PREFIX)) ?: return null
+                CommandSpec.argvOf(c, a.opt("args")?.takeIf { it != JSONObject.NULL }?.toString(), a)
+            }
+            else -> null
+        }
+    }
+
     fun handle(server: ApiServer, r: ApiServer.Req): ApiServer.Resp {
         val body = r.bodyText.trim()
         if (body.startsWith("[")) {
             val arr = runCatching { JSONArray(body) }.getOrElse { return ApiServer.Resp.json(error(null, -32700, "parse error"), 400) }
+            // A whole batch is never a short control. Individual commands acquire their
+            // verified session wait budget in runFor before they execute.
+            r.admit(HttpAdmission.Lane.NORMAL)?.let { return it }
+            val anyModern = McpProtocol.isModernRequest(r, null) || (0 until arr.length()).any { McpProtocol.isModernRequest(r, arr.optJSONObject(it)) }
+            if (anyModern) return McpModern.handleBatch(server, r, arr)
             val out = JSONArray()
             val afterSends = ArrayList<() -> Unit>()
             for (i in 0 until arr.length()) one(server, r, arr.optJSONObject(i), null) { fn -> fn?.let { afterSends += it } }?.let { out.put(it) }
@@ -69,7 +83,25 @@ internal object Mcp {
             return (if (out.length() == 0) ApiServer.Resp(202, "text/plain", ByteArray(0)) else ApiServer.Resp.json(out)).withAfterSend(after)
         }
         val msg = runCatching { JSONObject(body) }.getOrElse { return ApiServer.Resp.json(error(null, -32700, "parse error"), 400) }
-        // A tool call that asked for progress, from a caller that reads an event stream: stream it.
+        val params = msg.optJSONObject("params")
+        val method = msg.optString("method")
+        val lane = when (method) {
+            "ping", "tasks/cancel", "tasks/get" -> HttpAdmission.Lane.CONTROL
+            "tools/call" -> {
+                val argv = params?.let(::resolveToolArgv)
+                when {
+                    argv == null -> HttpAdmission.Lane.NORMAL
+                    r.accepts("text/event-stream") && params?.optJSONObject("_meta")?.has("progressToken") == true -> HttpAdmission.Lane.WAIT
+                    else -> HttpAdmission.command(argv)
+                }
+            }
+            // tasks/get leaves the reserve before an inline terminal payload is rendered.
+            else -> HttpAdmission.Lane.NORMAL
+        }
+        r.admit(lane, if (lane == HttpAdmission.Lane.WAIT) server.sessionOf(r, params?.optJSONObject("arguments")) else null)?.let { return it }
+        if (McpProtocol.isModernRequest(r, msg)) return McpModern.handleSingle(server, r, msg)
+
+        // Legacy initialize-based MCP flow.
         val token = msg.optJSONObject("params")?.optJSONObject("_meta")?.opt("progressToken")
         if (msg.optString("method") == "tools/call" && token != null && token != JSONObject.NULL && r.accepts("text/event-stream")) return ApiServer.Resp.sse { em ->
             var n = 0
@@ -92,36 +124,42 @@ internal object Mcp {
         if (m == null) return error(null, -32600, "invalid request")
         val id = m.opt("id")
         val method = m.optString("method")
-        if (id == null || id == JSONObject.NULL) return null // notification / response
+        if (id == null || id == JSONObject.NULL) return null
         val p = m.optJSONObject("params") ?: JSONObject()
         return when (method) {
             "initialize" -> {
                 val want = p.optString("protocolVersion")
+                val chosen = if (want in VERSIONS) want else VERSIONS.first()
+                val ci = p.optJSONObject("clientInfo")
+                val clientLabel = ci?.let {
+                    listOfNotNull(it.optString("name").takeIf { s -> s.isNotBlank() }, it.optString("version").takeIf { s -> s.isNotBlank() })
+                        .joinToString("/")
+                }?.takeIf { it.isNotBlank() } ?: r.headers["user-agent"]?.take(48)
+                McpDiag.recordHandshake(if (r.viaPublic) "public" else "local", chosen, clientLabel)
                 result(id, JSONObject()
-                    .put("protocolVersion", if (want in VERSIONS) want else VERSIONS.first())
+                    .put("protocolVersion", chosen)
                     .put("capabilities", JSONObject().put("tools", JSONObject().put("listChanged", false)))
                     .put("serverInfo", JSONObject().put("name", "agent-vscreen").put("version", BuildConfig.VERSION_NAME))
-                    // The short guide, so every new conversation of an MCP agent knows how to use us without a saved note.
-                    .put("instructions", tr("Agent-VScreen：这台手机上的后台副屏。要打开、查看或操作手机里的应用时用这里的工具，它在看不见的副屏上操作，不打扰用户主屏，不需要 adb。\n\n",
-                        "Agent-VScreen: a background screen on this phone. To open, view or operate apps on the phone use these tools; they work on an invisible second screen, never disturb the user's screen, and need no adb.\n\n") + AgentGuide.guide().replace("`vscreen ", "`")))
+                    .put("instructions", McpProtocol.serverInstructions()))
             }
             "ping" -> result(id, JSONObject())
             "tools/list" -> result(id, JSONObject().put("tools", toolsList()))
             "tools/call" -> {
-                val name = p.optString("name")
+                val argv = resolveToolArgv(p) ?: return error(id, -32602, "unknown tool ${p.optString("name")}")
                 val a = p.optJSONObject("arguments") ?: JSONObject()
-                val argv: List<String> = when {
-                    name == "vscreen" -> ApiServer.splitCommand(a.optString("command").trim())
-                    name.startsWith(PREFIX) -> {
-                        val c = CommandSpec.of(name.removePrefix(PREFIX)) ?: return error(id, -32602, "unknown tool $name")
-                        CommandSpec.argvOf(c, a.opt("args")?.takeIf { it != JSONObject.NULL }?.toString(), a)
-                    }
-                    else -> return error(id, -32602, "unknown tool $name")
-                }
                 val session = server.sessionOf(r, a)
-                val (res, replayed) = server.runFor(r, argv, session, p.optJSONObject("_meta")?.optString("requestId")?.takeIf { it.isNotBlank() }, onStep)
+                val reqId = p.optJSONObject("_meta")?.optString("requestId")?.trim()?.takeIf { it.isNotEmpty() }?.take(64)
+                val (res, replayed) = server.runFor(r, argv, session, reqId, onStep)
                 onAfterSend?.invoke(res.afterSend)
-                result(id, toolResult(server, res, replayed, session))
+                val out = toolResult(server, res, replayed, session)
+                McpDiag.recordToolReply(
+                    via = if (r.viaPublic) "public" else "local",
+                    protocol = r.headers["mcp-protocol-version"]?.takeIf { it.isNotBlank() } ?: "legacy",
+                    tool = p.optString("name").ifBlank { argv.firstOrNull() ?: "?" },
+                    content = out.optJSONArray("content"),
+                    isError = out.optBoolean("isError"),
+                )
+                result(id, out)
             }
             "resources/list" -> result(id, JSONObject().put("resources", JSONArray()))
             "prompts/list" -> result(id, JSONObject().put("prompts", JSONArray()))
@@ -129,19 +167,23 @@ internal object Mcp {
         }
     }
 
-    private fun toolResult(server: ApiServer, res: NativeOffloadResult, replayed: Boolean, session: String?): JSONObject {
+    internal fun toolResult(server: ApiServer, res: NativeOffloadResult, replayed: Boolean, session: String?): JSONObject {
         val shots = ShotStore.refs(res.output)
-        // 1.4.0-beta2: only pictures that say something new, as compact copies (ImagePolicy).
         val sent = ImagePolicy.pick(res, shots)
-        var text = res.output
-        shots.forEachIndexed { i, n -> text = text.replace(ShotStore.REF + n, if (n in sent) tr("[图${sent.indexOf(n) + 1}，见附图]", "[picture ${sent.indexOf(n) + 1}, attached]") else ImagePolicy.leftOut()) }
-        val content = JSONArray().put(JSONObject().put("type", "text").put("text", text))
+        val content = JSONArray().put(JSONObject().put("type", "text"))
+        val attachment = LinkedHashMap<String, String>()
         for (n in sent) {
             val f = ShotStore.file(server.ctxFiles(), ImagePolicy.sendName(server.ctxFiles(), res, n)) ?: continue
-            content.put(JSONObject().put("type", "image").put("mimeType", "image/jpeg").put("data", Base64.encodeToString(f.readBytes(), Base64.NO_WRAP)))
+            val bytes = runCatching { f.readBytes() }.getOrNull() ?: continue
+            // content[0] is the text, so the first attached image is content[1], i.e. picture 1.
+            attachment[n] = tr(S.mcp_picture_attached, content.length())
+            content.put(JSONObject().put("type", "image").put("mimeType", "image/jpeg").put("data", Base64.encodeToString(bytes, Base64.NO_WRAP)))
         }
-        val structured = JSONObject()
-        res.data?.let { d -> for (k in d.keys()) structured.put(k, d.get(k)) }
+        val text = ShotStore.IN_TEXT.replace(res.output) { attachment[it.groupValues[1]] ?: ImagePolicy.leftOut() }
+        content.getJSONObject(0).put("text", text)
+        // MCP already sends inline images, including on public servers without a /shot route. Reuse the actual
+        // attachment labels instead of leaking internal names, inventing URLs, or adding more image bytes.
+        val structured = res.data?.let { projectShotRefs(it) { name -> attachment[name] ?: JSONObject.NULL } } ?: JSONObject()
         structured.put("ok", res.exitCode == 0).put("code", res.codeOrDefault).put("exit", res.exitCode)
             .put("next", if (res.exitCode == 0) "none" else com.kilon.agentvscreen.cmd.Codes.next(res.codeOrDefault))
             .put("returned_at", res.data?.optLong("returned_at")?.takeIf { it > 0L } ?: System.currentTimeMillis())
@@ -155,7 +197,78 @@ internal object Mcp {
         return JSONObject().put("content", content).put("structuredContent", structured).put("isError", res.exitCode != 0)
     }
 
-    private fun result(id: Any, r: JSONObject) = JSONObject().put("jsonrpc", "2.0").put("id", id).put("result", r)
-    private fun error(id: Any?, code: Int, msg: String) = JSONObject().put("jsonrpc", "2.0").put("id", id ?: JSONObject.NULL)
-        .put("error", JSONObject().put("code", code).put("message", msg))
+    private fun result(id: Any, r: JSONObject) = McpProtocol.jsonRpcResult(id, r)
+    private fun error(id: Any?, code: Int, msg: String) = McpProtocol.jsonRpcError(id, code, msg)
+}
+
+/**
+ * Passive ring buffer of recent MCP handshakes and `tools/call` content-block shapes (block types & byte sizes only;
+ * never screen text or base64 data) so diagnostics prove whether `type: "image"` blocks were actually sent on the wire.
+ */
+internal object McpDiag {
+    private const val MAX = 16
+    private val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.ROOT)
+    private val lock = Any()
+    private val handshakes = ArrayDeque<String>()
+    private val replies = ArrayDeque<String>()
+
+    fun recordHandshake(via: String, protocol: String, client: String?) {
+        val who = client?.let { com.kilon.agentvscreen.host.LogDigest.scrub(it).take(48) } ?: "-"
+        val line = "${fmt.format(java.util.Date())} [$via] proto=$protocol client=$who"
+        synchronized(lock) {
+            if (handshakes.size >= 6) handshakes.removeFirst()
+            handshakes.addLast(line)
+        }
+    }
+
+    fun recordToolReply(via: String, protocol: String, tool: String, content: JSONArray?, isError: Boolean) {
+        val blocks = buildList {
+            if (content != null) {
+                for (i in 0 until content.length()) {
+                    val o = content.optJSONObject(i) ?: continue
+                    val type = o.optString("type", "?")
+                    when (type) {
+                        "image" -> {
+                            val mime = o.optString("mimeType", "image/*")
+                            val b64Len = o.optString("data").length
+                            val rawBytes = (b64Len * 3L) / 4L
+                            add("$mime(${formatBytes(rawBytes)})")
+                        }
+                        "text" -> add("text(${formatBytes(o.optString("text").toByteArray(Charsets.UTF_8).size.toLong())})")
+                        else -> add(type)
+                    }
+                }
+            }
+        }.ifEmpty { listOf("empty") }.joinToString(", ")
+        val err = if (isError) " ERROR" else ""
+        val line = "${fmt.format(java.util.Date())} [$via/$protocol] $tool -> [$blocks]$err"
+        synchronized(lock) {
+            if (replies.size >= MAX) replies.removeFirst()
+            replies.addLast(line)
+        }
+    }
+
+    private fun formatBytes(b: Long): String = when {
+        b >= 1024 -> String.format(java.util.Locale.ROOT, "%.1fKiB", b / 1024.0)
+        else -> "${b}B"
+    }
+
+    fun summary(maxReplies: Int = 10): String = synchronized(lock) {
+        if (handshakes.isEmpty() && replies.isEmpty()) return ""
+        buildString {
+            if (handshakes.isNotEmpty()) {
+                appendLine("handshakes:")
+                handshakes.forEach { appendLine("  $it") }
+            }
+            if (replies.isNotEmpty()) {
+                appendLine("recent tools/call replies:")
+                replies.takeLast(maxReplies).forEach { appendLine("  $it") }
+            }
+        }.trimEnd()
+    }
+
+    internal fun resetForTest() = synchronized(lock) {
+        handshakes.clear()
+        replies.clear()
+    }
 }

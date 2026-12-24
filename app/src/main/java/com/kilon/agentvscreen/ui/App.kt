@@ -1,5 +1,6 @@
 package com.kilon.agentvscreen.ui
 
+import com.kilon.agentvscreen.S
 import androidx.compose.material.icons.outlined.AddLink
 import top.yukonga.miuix.kmp.basic.Icon
 import androidx.compose.foundation.background
@@ -55,16 +56,27 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kilon.agentvscreen.core.BackgroundOperation
+import com.kilon.agentvscreen.core.StateRevision
+import com.kilon.agentvscreen.core.refreshPulses
+import com.kilon.agentvscreen.host.HostService
+import com.kilon.agentvscreen.host.Liveness
 import com.kilon.agentvscreen.host.Prefs
+import com.kilon.agentvscreen.host.Privileged
+import com.kilon.agentvscreen.host.ServiceControl
+import com.kilon.agentvscreen.host.ShizukuManager
+import com.kilon.agentvscreen.host.VScreenAccessibilityService
 import com.kilon.agentvscreen.host.Setup
 import com.kilon.agentvscreen.tr
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -126,13 +138,19 @@ sealed interface Route : NavKey {
     @Serializable data class PublicGuide(val channel: String) : Route
     @Serializable data object Security : Route
     @Serializable data object FloatingWindow : Route
+    @Serializable data object Lifecycle : Route
+    @Serializable data object Thermal : Route
     @Serializable data object Tokens : Route
+    @Serializable data object ConnectionStatus : Route
     @Serializable data object Rules : Route
     @Serializable data object Schedules : Route
     @Serializable data object Lessons : Route
+    @Serializable data class AppRoutines(val pkg: String) : Route
+    @Serializable data object KeptShare : Route
     @Serializable data object Sound : Route
     @Serializable data object Log : Route
     @Serializable data object Diag : Route
+    @Serializable data object Feedback : Route
     @Serializable data object Help : Route
     @Serializable data class Task(val id: Long) : Route
 }
@@ -147,10 +165,13 @@ internal object ChangesSheetHost {
 
 /** What a page may ask of the activity. */
 interface AppHost {
-    fun copy(label: String, text: String)
+    fun copy(label: String, text: String, sensitive: Boolean = false)
     fun say(text: String)
     fun grantShizuku()
-    fun diagnostics(items: List<Setup.Item>): String
+    fun diagnostics(
+        items: List<Setup.Item>,
+        request: com.kilon.agentvscreen.host.DiagRequest,
+    ): com.kilon.agentvscreen.host.DiagReport
     fun recreateForLanguage()
 }
 
@@ -164,11 +185,11 @@ class Nav(val stack: NavBackStack, private val selectTab: (Int) -> Unit) {
     fun tab(i: Int) { while (stack.size > 1) stack.removeAt(stack.lastIndex); selectTab(i) }
 }
 
-/** What several pages read: the setup check, the switch, background trouble; refreshed every 2 s while shown. */
-@Stable
 /** Setup items that never count as "left to do": accessibility (only the user can turn it on) and the detector (optional, AGPL notice). */
 private val NOT_COUNTED = setOf("accessibility", "detector")
 
+/** The shared setup check, service switch and background problem used by the pages. */
+@Stable
 class AppState {
     var items by mutableStateOf(emptyList<Setup.Item>())
     var serviceOn by mutableStateOf(false)
@@ -177,7 +198,9 @@ class AppState {
     var tick by mutableIntStateOf(0)
     val allOk get() = items.isNotEmpty() && items.filter { it.key !in NOT_COUNTED }.all { it.ok }
     val left get() = items.count { !it.ok && it.key !in NOT_COUNTED }
-    fun bump() { tick++ }
+    private val manualChanges = StateRevision()
+    internal val revision = manualChanges.changes
+    fun bump() { tick++; manualChanges.changed() }
 }
 
 const val TAB_CONNECT = 1
@@ -192,16 +215,33 @@ val LocalApp = staticCompositionLocalOf<AppState> { error("no state") }
 fun AppRoot(host: AppHost, firstPage: Route?, snack: SnackbarHostState, firstTab: Int = 0) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val app = remember { AppState() }
-    LaunchedEffect(Unit) {
-        while (true) {
-            app.items = withContext(Dispatchers.IO) { runCatching { BackgroundOperation.refreshStatus(); Setup.check(ctx) }.getOrDefault(app.items) }
-            app.liveProblem = com.kilon.agentvscreen.host.Liveness.problem()
-            app.serviceOn = Prefs.serviceOn(ctx)
-            delay(2_000)
+    val scope = rememberCoroutineScope()
+    val fallback = remember(scope) {
+        // Some OEM settings changes have no reliable callbacks. One foreground pulse only
+        // resamples each visible source; unchanged snapshots do not invalidate any page.
+        refreshPulses(OEM_REFRESH_MS).shareIn(scope, SharingStarted.WhileSubscribed())
+    }
+    CompositionLocalProvider(LocalOemRefresh provides fallback) {
+    val appPrefs = remember(ctx) { ctx.getSharedPreferences("agent_vscreen", android.content.Context.MODE_PRIVATE) }
+    val detectorPrefs = remember(ctx) { ctx.getSharedPreferences("vscreen_detector", android.content.Context.MODE_PRIVATE) }
+    ObserveUiUpdates(ctx, sources = listOf(
+        Privileged.snapshot, ShizukuManager.snapshot, VScreenAccessibilityService.connected,
+        Liveness.revision, app.revision,
+        preferenceChanges(detectorPrefs, "license_ok", "license_skipped"),
+    )) {
+        val items = withContext(Dispatchers.IO) {
+            runCatching { BackgroundOperation.refreshStatus(); Setup.check(ctx) }.getOrNull()
         }
+        if (items != null) app.items = items
+    }
+    ObserveUiUpdates(ctx, sources = listOf(preferenceChanges(appPrefs, "service_on", "agents_blocked"))) {
+        app.serviceOn = Prefs.serviceOn(ctx)
+        ServiceControl.now(ctx)
+    }
+    ObserveUiUpdates(sources = listOf(HostService.alive, Liveness.revision)) {
+        app.liveProblem = Liveness.problem()
     }
     val pager = rememberPagerState(initialPage = firstTab, pageCount = { 4 })
-    val scope = rememberCoroutineScope()
     val stack = rememberNavBackStack<Route>(Route.Main)
     // 1.4.0-beta11 (rainbow: from the first tab straight to the third or fourth stuttered): animating across several
     // pages composed and drew every page in between. Jump next to the target at once, then slide the last page only.
@@ -233,7 +273,7 @@ fun AppRoot(host: AppHost, firstPage: Route?, snack: SnackbarHostState, firstTab
         Box(Modifier.fillMaxSize()) {
             NavDisplay(backStack = stack, onBack = { nav.back() }) {
                 val swipe = NavSwipeDirection.LeftToRight
-                entry<Route.Main> { MainTabs(pager) }
+                entry<Route.Main> { MainTabs(pager, stack.lastOrNull() == Route.Main) }
                 entry<Route.Setup>(swipeDismiss = swipe) { SetupFlowPage() }
                 entry<Route.Connect>(swipeDismiss = swipe) { ConnectPage() }
                 entry<Route.Remote>(swipeDismiss = swipe) { RemotePage() }
@@ -241,15 +281,21 @@ fun AppRoot(host: AppHost, firstPage: Route?, snack: SnackbarHostState, firstTab
                 entry<Route.PublicGuide>(swipeDismiss = swipe) { PublicGuidePage(it.channel) }
                 entry<Route.Security>(swipeDismiss = swipe) { SecurityPage() }
                 entry<Route.FloatingWindow>(swipeDismiss = swipe) { FloatingWindowPage() }
+                entry<Route.Lifecycle>(swipeDismiss = swipe) { LifecyclePage() }
+                entry<Route.Thermal>(swipeDismiss = swipe) { ThermalPage() }
                 entry<Route.NewAgent>(swipeDismiss = swipe) { NewAgentPage() }
                 entry<Route.Agent>(swipeDismiss = swipe) { r -> AgentPage(r.id) }
                 entry<Route.Tokens>(swipeDismiss = swipe) { TokensPage() }
+                entry<Route.ConnectionStatus>(swipeDismiss = swipe) { ConnectionStatusPage() }
                 entry<Route.Rules>(swipeDismiss = swipe) { RulesPage() }
                 entry<Route.Schedules>(swipeDismiss = swipe) { SchedulesPage() }
                 entry<Route.Lessons>(swipeDismiss = swipe) { LessonsPage() }
+                entry<Route.AppRoutines>(swipeDismiss = swipe) { r -> AppRoutinesPage(r.pkg) }
+                entry<Route.KeptShare>(swipeDismiss = swipe) { KeptSharePage() }
                 entry<Route.Sound>(swipeDismiss = swipe) { SoundPage() }
                 entry<Route.Log>(swipeDismiss = swipe) { LogPage() }
                 entry<Route.Diag>(swipeDismiss = swipe) { DiagPage() }
+                entry<Route.Feedback>(swipeDismiss = swipe) { FeedbackPage() }
                 entry<Route.Help>(swipeDismiss = swipe) { HelpPage() }
                 entry<Route.Task>(swipeDismiss = swipe) { r -> TaskPage(r.id) }
             }
@@ -284,6 +330,7 @@ fun AppRoot(host: AppHost, firstPage: Route?, snack: SnackbarHostState, firstTab
             },
         )
         }
+    }
     }
 }
 
@@ -326,7 +373,7 @@ private fun ChangesBottomSheet(
                     val improvedItems = rel.items.filter { it.kind == com.kilon.agentvscreen.Changes.Kind.IMPROVED }
                     if (newItems.isNotEmpty()) {
                         Text(
-                            tr("新功能", "New"),
+                            tr(S.app_new),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MiuixTheme.colorScheme.primary,
@@ -337,7 +384,7 @@ private fun ChangesBottomSheet(
                     }
                     if (improvedItems.isNotEmpty()) {
                         Text(
-                            tr("改进", "Improved"),
+                            tr(S.app_improved),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -354,7 +401,7 @@ private fun ChangesBottomSheet(
                 modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
                 color = MiuixTheme.colorScheme.primary,
             ) {
-                Text(tr("知道了", "Got it"), color = MiuixTheme.colorScheme.onPrimary)
+                Text(tr(S.app_ok), color = MiuixTheme.colorScheme.onPrimary)
             }
         }
     }
@@ -398,17 +445,17 @@ private fun ChangeItemRow(
 
 /** The four tabs, swiped or picked in the floating bar; the bar blurs the tab behind it. */
 @Composable
-private fun MainTabs(pager: androidx.compose.foundation.pager.PagerState) {
+private fun MainTabs(pager: androidx.compose.foundation.pager.PagerState, top: Boolean) {
     val nav = LocalNav.current
     val scope = rememberCoroutineScope()
     val surface = MiuixTheme.colorScheme.surface
     val backdrop = if (Glass.blurOk) rememberLayerBackdrop { drawRect(surface); drawContent() } else null
     val app = LocalApp.current
     val tabs = listOf(
-        Triple(tr("现在", "Now"), MiuixIcons.Home, 0),
-        Triple(tr("接入", "Connect"), androidx.compose.material.icons.Icons.Outlined.AddLink, TAB_CONNECT),
-        Triple(tr("记录", "Records"), MiuixIcons.Recent, TAB_RECORDS),
-        Triple(tr("设置", "Settings"), MiuixIcons.Settings, 3),
+        Triple(tr(S.app_now), MiuixIcons.Home, 0),
+        Triple(tr(S.app_connect), androidx.compose.material.icons.Icons.Outlined.AddLink, TAB_CONNECT),
+        Triple(tr(S.app_records), MiuixIcons.Recent, TAB_RECORDS),
+        Triple(tr(S.app_settings), MiuixIcons.Settings, 3),
     )
     Scaffold(
         bottomBar = {
@@ -448,11 +495,13 @@ private fun MainTabs(pager: androidx.compose.foundation.pager.PagerState) {
                 state = pager, beyondViewportPageCount = keep, verticalAlignment = Alignment.Top,
                 flingBehavior = PagerDefaults.flingBehavior(state = pager),
             ) { page ->
-                when (page) {
-                    0 -> OverviewTab(bottom)
-                    TAB_CONNECT -> ConnectPage(tab = true, bottom = bottom)
-                    TAB_RECORDS -> RecordsTab(bottom)
-                    else -> SettingsTab(bottom)
+                CompositionLocalProvider(LocalUiVisible provides (top && pager.settledPage == page)) {
+                    when (page) {
+                        0 -> OverviewTab(bottom)
+                        TAB_CONNECT -> ConnectPage(tab = true, bottom = bottom)
+                        TAB_RECORDS -> RecordsTab(bottom)
+                        else -> SettingsTab(bottom)
+                    }
                 }
             }
             }
@@ -477,11 +526,15 @@ fun MiuixPage(
     back: Boolean = true,
     bottom: Dp = 0.dp,
     subtitle: String = "",
-    /** Top-left of the bar when there is no back arrow (the home page's state pill). */
-    lead: (@Composable () -> Unit)? = null,
+    /**
+     * Top-left of the bar when there is no back arrow (the home page's state pill). It is given how far the large
+     * title has folded into the bar (0..1), so it can step aside for the folded title (2.0.1-beta2).
+     */
+    lead: (@Composable (folded: () -> Float) -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {},
     marqueeTitle: Boolean = false,
     resetScrollKey: Any? = null,
+    floatingActionButton: @Composable () -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val nav = LocalNav.current
@@ -504,8 +557,8 @@ fun MiuixPage(
                 colors = BlurDefaults.blurColors(blendColors = listOf(BlendColorEntry(color = surface.copy(0.8f))))) else Modifier) {
                 val navigation: @Composable () -> Unit = {
                     if (back) IconButton(onClick = { nav.back() }, modifier = Modifier.padding(start = 16.dp)) {
-                        Icon(MiuixIcons.Back, tr("返回", "Back"))
-                    } else lead?.invoke()
+                        Icon(MiuixIcons.Back, tr(S.app_back))
+                    } else lead?.invoke { bar.state.collapsedFraction }
                 }
                 val barColor = if (blurNow) Color.Transparent else surface
                 if (marqueeTitle) TaskTitleBar(title, subtitle, bar, barColor, navigation, actions)
@@ -513,6 +566,7 @@ fun MiuixPage(
                     color = barColor, navigationIcon = navigation, actions = actions)
             }
         },
+        floatingActionButton = floatingActionButton,
     ) { pad ->
         Box(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier) {
             Column(
@@ -534,6 +588,12 @@ fun MiuixLazyPage(
     back: Boolean = true,
     bottom: Dp = 0.dp,
     actions: @Composable RowScope.() -> Unit = {},
+    /**
+     * 2.0.4-beta3 (rainbow: the records page's agent picker floated above its title): a control that belongs to the
+     * title, such as a filter. It sits at the end of the large title's line and moves into the bar once that folds.
+     */
+    titleEnd: (@Composable () -> Unit)? = null,
+    floatingActionButton: @Composable () -> Unit = {},
     content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit,
 ) {
     val nav = LocalNav.current
@@ -547,12 +607,15 @@ fun MiuixLazyPage(
         topBar = {
             Box(if (blurNow && backdrop != null) Modifier.textureBlur(backdrop = backdrop, shape = RectangleShape, blurRadius = 25f,
                 colors = BlurDefaults.blurColors(blendColors = listOf(BlendColorEntry(color = surface.copy(0.8f))))) else Modifier) {
-                TopAppBar(title = title, scrollBehavior = bar, color = if (blurNow) Color.Transparent else surface,
-                    navigationIcon = {
-                        if (back) IconButton(onClick = { nav.back() }, modifier = Modifier.padding(start = 16.dp)) { Icon(MiuixIcons.Back, tr("返回", "Back")) }
-                    }, actions = actions)
+                val navigation: @Composable () -> Unit = {
+                    if (back) IconButton(onClick = { nav.back() }, modifier = Modifier.padding(start = 16.dp)) { Icon(MiuixIcons.Back, tr(S.app_back)) }
+                }
+                val barColor = if (blurNow) Color.Transparent else surface
+                if (titleEnd != null) TaskTitleBar(title, "", bar, barColor, navigation, actions, titleEnd)
+                else TopAppBar(title = title, scrollBehavior = bar, color = barColor, navigationIcon = navigation, actions = actions)
             }
         },
+        floatingActionButton = floatingActionButton,
     ) { pad ->
         Box(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier) {
             androidx.compose.foundation.lazy.LazyColumn(
@@ -609,7 +672,7 @@ fun rememberFold(keep: Int = 4): Fold = Fold(keep, androidx.compose.runtime.save
 fun FoldToggle(fold: Fold, size: Int) {
     Row(Modifier.fillMaxWidth().clickable { fold.open.value = !fold.open.value }.padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Text(if (fold.open.value) tr("收起", "Show less") else tr("还有 ${size - fold.keep} 个", "${size - fold.keep} more"),
+        Text(if (fold.open.value) tr(S.app_collapse) else tr(S.app_more, size - fold.keep),
             modifier = Modifier.weight(1f), fontSize = 15.sp, color = MiuixTheme.colorScheme.primary)
         top.yukonga.miuix.kmp.basic.Icon(
             if (fold.open.value) androidx.compose.material.icons.Icons.Outlined.KeyboardArrowUp else androidx.compose.material.icons.Icons.Outlined.KeyboardArrowDown,
@@ -636,6 +699,7 @@ internal fun TaskTitleBar(
     color: Color,
     navigation: @Composable () -> Unit,
     actions: @Composable RowScope.() -> Unit,
+    titleEnd: (@Composable () -> Unit)? = null,
 ) {
     val state = scrollBehavior.state
     val collapsed by remember(state) { androidx.compose.runtime.derivedStateOf { state.collapsedFraction >= 0.5f } }
@@ -650,6 +714,7 @@ internal fun TaskTitleBar(
                     fontSize = styles.title3.fontSize, color = colors.onSurface, fontWeight = FontWeight.Medium)
             }
             Row(verticalAlignment = Alignment.CenterVertically, content = actions)
+            if (titleEnd != null && collapsed) Box(Modifier.padding(end = Edge.text)) { titleEnd() }
         }
         // Keep the large slot measured while collapsed so it can expand again. Only the active title animates.
         Column(Modifier.fillMaxWidth().clipToBounds().layout { measurable, constraints ->
@@ -662,9 +727,18 @@ internal fun TaskTitleBar(
             layout(child.width, (child.height + state.heightOffset.toInt()).coerceAtLeast(0)) { child.placeRelative(0, 0) }
         }.padding(horizontal = TopAppBarDefaults.TitlePadding).padding(bottom =
             if (subtitle.isEmpty()) TopAppBarDefaults.LargeTitleBottomPadding else TopAppBarDefaults.SubtitleBottomPadding)) {
-            // Keep the same line height when hidden; an empty title still occupies one line.
-            Text(if (collapsed) "" else title, modifier = if (collapsed) Modifier else Modifier.scrollIfLong(),
-                color = colors.onSurface, fontSize = styles.title1.fontSize, maxLines = 1, softWrap = false)
+            // Keep the same line height when hidden; empty "" drops CJK fallback font metrics and shrinks heightOffsetLimit.
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    title,
+                    modifier = Modifier.weight(1f).then(if (collapsed) Modifier.clearAndSetSemantics {} else Modifier.scrollIfLong()),
+                    color = if (collapsed) Color.Transparent else colors.onSurface,
+                    fontSize = styles.title1.fontSize,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                if (titleEnd != null && !collapsed) Box(Modifier.padding(start = 12.dp)) { titleEnd() }
+            }
             if (subtitle.isNotEmpty()) Text(subtitle, color = colors.onSurfaceVariantSummary, style = styles.body2)
         }
     }

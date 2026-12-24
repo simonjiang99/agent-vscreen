@@ -1,5 +1,6 @@
 package com.kilon.agentvscreen.api
 
+import com.kilon.agentvscreen.S
 import com.kilon.agentvscreen.tr
 
 import android.content.Context
@@ -80,8 +81,8 @@ object ApiConfig {
         val u = normalizeControlUrl(v) ?: return null
         val uri = runCatching { java.net.URI(u) }.getOrNull()
         return when {
-            uri == null || uri.host.isNullOrBlank() -> tr("看不懂这个地址，应该像 https://hs.example.com", "Not an address; it should look like https://hs.example.com")
-            uri.scheme != "https" && uri.scheme != "http" -> tr("只能是 https:// 或 http:// 开头", "It must start with https:// or http://")
+            uri == null || uri.host.isNullOrBlank() -> tr(S.api_config_not_an_address_it_should)
+            uri.scheme != "https" && uri.scheme != "http" -> tr(S.api_config_it_must_start_with_https)
             else -> null
         }
     }
@@ -91,7 +92,27 @@ object ApiConfig {
         get() = prefs.getString("tailnet_authkey", null)?.takeIf { it.isNotBlank() }
         set(v) { prefs.edit().putString("tailnet_authkey", v?.trim()).apply() }
 
-    fun setPort(p: Int) { prefs.edit().putInt("port", p.coerceIn(1024, 65535)).apply() }
+    /** 2.0.4: the highest port the user may pick, so the whole fallback span [p] .. [p] + PORT_SPAN - 1 is a real port. */
+    const val MAX_PORT = 65535 - PORT_SPAN + 1
+
+    /**
+     * 2.0.4 (rainbow: 直接支持 app 内自定义端口): why [p] cannot be the agent port, or null when it can. The span after it
+     * must stay clear of the ports the app takes for itself: the internal range behind Gate and the public MCP range.
+     */
+    fun portProblem(p: Int): String? {
+        if (p !in 1024..MAX_PORT) return tr(S.api_config_port_out_of_range, 1024, MAX_PORT)
+        val own = listOf(INTERNAL_BASE to INTERNAL_BASE + PORT_SPAN - 1,
+            PublicServer.DEFAULT_PORT to PublicServer.DEFAULT_PORT + PublicServer.PORT_SPAN - 1)
+        own.firstOrNull { (a, b) -> p <= b && p + PORT_SPAN - 1 >= a }?.let { (a, b) ->
+            return tr(S.api_config_port_reserved, a, b)
+        }
+        return null
+    }
+
+    fun setPort(p: Int) {
+        require(portProblem(p) == null) { "port $p not allowed" }
+        prefs.edit().putInt("port", p).apply()
+    }
     fun resetToken() { prefs.edit().putString("token", newToken()).commit(); Tokens.syncMain() }
 
     /** 1.2: requests from other devices must be signed (the token never travels). Off = Bearer is accepted there too (MCP clients cannot sign). */
@@ -129,6 +150,11 @@ object ApiConfig {
     fun installLine(base: String = baseUrl, token: String = this.token): String =
         if (base == baseUrl) "curl -fsS $base/cli | sh -s -- install $token"
         else "curl -fsS $base/cli | VSCREEN_URL=$base sh -s -- install $token"
+
+    /** One-line CLI install using a 10-minute single-use onboarding code (keeps permanent tokens out of chats/argv). */
+    fun installLineForCode(base: String = baseUrl, code: String): String =
+        if (base == baseUrl) "curl -fsS $base/cli | VSCREEN_CODE=$code sh -s -- install"
+        else "curl -fsS $base/cli | VSCREEN_URL=$base VSCREEN_CODE=$code sh -s -- install"
 
     /** MCP client config (streamable HTTP). */
     fun mcpJson(base: String = baseUrl, token: String = this.token): String = """{

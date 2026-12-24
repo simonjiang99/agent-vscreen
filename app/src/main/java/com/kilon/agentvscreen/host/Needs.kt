@@ -1,5 +1,8 @@
 package com.kilon.agentvscreen.host
 
+import com.kilon.agentvscreen.core.Clock
+import com.kilon.agentvscreen.S
+import com.kilon.agentvscreen.tr
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -37,23 +40,22 @@ object Needs {
     const val CHECK_NUDGE_MS = 5 * 60_000L
 
     fun checkpoint(ctx: Context, session: String, what: String, app: String?) {
-        val at = System.currentTimeMillis()
+        val at = Clock.monoMs()
         val agent = com.kilon.agentvscreen.api.Agents.ofSession(session)
         quiet("checkpoint-event") { com.kilon.agentvscreen.api.EventHub.post(ctx, session, "checkpoint", what.take(60),
-            com.kilon.agentvscreen.tr("流程停在检查点：$what。先看画面（act 不带步骤），再按上次回执里的命令接着跑", "The run stopped at a checkpoint: $what. Look at the screen (act with no steps), then go on with the command from that reply")) }
+            tr(S.needs_the_run_stopped_at_a, what)) }
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-            if (com.kilon.agentvscreen.api.AgentLedger.of(agent).lastCallAt > at) return@postDelayed
+            if ((com.kilon.agentvscreen.api.AgentLedger.lastCallMonoAt(agent) ?: Long.MIN_VALUE) > at) return@postDelayed
             val who = com.kilon.agentvscreen.api.Agents.name(agent)
             com.kilon.agentvscreen.core.VScreenHandoff.alert(ctx, 8400 + (agent.hashCode() and 0x3f),
-                com.kilon.agentvscreen.tr("「$who」的流程停在检查点", "\"$who\"'s run stopped at a checkpoint"),
-                com.kilon.agentvscreen.tr("要它看的是：$what。它还没回来看，手机不会自己往下做。可以让它来接着，或者你自己在副屏上看一下。",
-                    "It was to look at: $what. It has not come back yet, and the phone does not go on by itself. Ask it to carry on, or look at the screen yourself."),
+                tr(S.needs_s_run_stopped_at_a, who),
+                tr(S.needs_it_was_to_look_at, what),
                 open(ctx, Page.HOME, 8))
         }, CHECK_NUDGE_MS)
     }
 
     /** An agent that was refused the screen because [owner] had it. */
-    data class Waiting(val session: String, val owner: String, val at: Long)
+    data class Waiting(val session: String, val owner: String, val at: Long, internal val monoAt: Long = Clock.monoMs())
 
     /** How long a refused agent stays listed (it retries on its own; this is for the user to see who is waiting). */
     const val WAIT_SHOWN_MS = 120_000L
@@ -69,9 +71,21 @@ object Needs {
     /** [session] has the screen now (or went away): it no longer waits. */
     fun got(session: String) { if (_waiting.value.containsKey(session)) _waiting.update { it - session } }
 
+    /** Remove waiting entries blocked on [owner] once the user explicitly hands off or releases [owner]'s screen. */
+    fun clearOwner(owner: String) {
+        if (_waiting.value.values.any { it.owner == owner }) {
+            _waiting.update { map -> map.filterValues { it.owner != owner } }
+        }
+    }
+
+    /** Drop all waiting-for-screen notices (e.g. service stopped or screen released). */
+    fun clearAll() {
+        if (_waiting.value.isNotEmpty()) _waiting.value = emptyMap()
+    }
+
     /** Waiting agents still worth showing, by agent (one line per agent, not per session). */
-    fun waitingNow(now: Long = System.currentTimeMillis(), owner: String?): List<Waiting> =
-        _waiting.value.values.filter { now - it.at < WAIT_SHOWN_MS && it.session != owner }
-            .groupBy { com.kilon.agentvscreen.api.Agents.ofSession(it.session) }.map { (_, l) -> l.maxBy { it.at } }
-            .sortedBy { it.at }
+    fun waitingNow(now: Long = Clock.monoMs(), owner: String?): List<Waiting> =
+        _waiting.value.values.filter { now - it.monoAt < WAIT_SHOWN_MS && it.session != owner }
+            .groupBy { com.kilon.agentvscreen.api.Agents.ofSession(it.session) }.map { (_, l) -> l.maxBy { it.monoAt } }
+            .sortedBy { it.monoAt }
 }

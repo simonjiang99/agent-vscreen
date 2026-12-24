@@ -154,7 +154,14 @@ def setup_root():
     check("app starts on Shizuku without Shizuku installed", wait_priv(("shizuku", "NOT_INSTALLED"), 45), str(priv_state()))
     # A slow emulator can swallow a tap (a "not responding" dialog came and went): tap again until the choice shows.
     for _ in range(3):
-        press_text(APP, ["Rooted? Use root instead", "手机已 root？改用 Root"])
+        press_text(APP, [
+            "Use Root instead (no Shizuku needed)",
+            "Root detected: use Root (no Shizuku needed)",
+            "改用 Root（无需 Shizuku）",
+            "检测到 Root：改用 Root（无需 Shizuku）",
+            "Rooted? Use root instead",
+            "手机已 root？改用 Root",
+        ])
         if wait_priv(("root", "READY"), 20) or (priv_state() or ("",))[0] == "root":
             break
     check("root granted and service connected", wait_priv(("root", "READY"), 60), str(priv_state()))
@@ -451,8 +458,15 @@ def main():
     check("second session told BUSY", r.get("code") == "BUSY", str(r.get("code")))
 
     if target:
-        el = next((e for e in els if e.get("text") == target), {})
-        session_and_control(target, el.get("x"), el.get("y"))
+        # launch --keep needs a page that stays put while the test runs. The first tappable text on the Settings home
+        # page is often the Google account picture, whose page belongs to Play services; on the emulator Play services
+        # restarts itself after a module update a few minutes after boot, the page dies and Settings comes back.
+        # Prefer a Settings page of Settings' own.
+        own = ("Network", "Connected devices", "Apps", "Notifications", "Battery", "Storage", "Sound", "Display")
+        keep_target = next((e.get("text") for e in els if e.get("tappable") and e.get("text")
+                            and any(str(e.get("text")).startswith(o) for o in own)), target)
+        el = next((e for e in els if e.get("text") == keep_target), {})
+        session_and_control(keep_target, el.get("x"), el.get("y"))
 
     r = api("release")
     check("release", r.get("ok") is True, str(r.get("code")))

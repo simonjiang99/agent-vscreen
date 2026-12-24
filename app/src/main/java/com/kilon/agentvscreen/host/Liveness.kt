@@ -1,5 +1,6 @@
 package com.kilon.agentvscreen.host
 
+import com.kilon.agentvscreen.S
 import com.kilon.agentvscreen.tr
 
 import android.content.ComponentName
@@ -9,6 +10,7 @@ import android.net.Uri
 import android.os.SystemClock
 import android.provider.Settings
 import org.json.JSONObject
+import com.kilon.agentvscreen.core.StateRevision
 
 /**
  * Is this process really kept alive while it sits in the background?
@@ -26,6 +28,12 @@ import org.json.JSONObject
  * 1.1.6: only freezes while the screen is on count against the setup ("screen-on freezes"). Vendor ROMs freeze even
  * allowed apps for a while after the screen goes off (screen-off power saving); nobody is driving the phone then, and
  * counting those made 系统后台管理 light up again every time the user came back to the app.
+ *
+ * 2.0.5: only freezes while the service keeps the process running as a foreground service count against the setup
+ * ([countsAgainstSetup]). On demand the service sleeps between agent turns; the process is then an ordinary cached app,
+ * and the system freezing it is expected and harmless (the helper wakes it for the next request). Counting those made
+ * 「系统已冻结后台运行」 show for users who had allowed everything, and nothing could clear it. The warning also clears
+ * when the fix grants every exemption ([markHandled]) and when no new screen-on freeze came for [FRESH_MS].
  */
 object Liveness {
     @Volatile var foreground = false; private set
@@ -41,6 +49,8 @@ object Liveness {
     @Volatile var lastScreenOnFreezeMs = 0L; private set
     /** Screen-on freezes since the user last opened the background settings page (or since start). */
     @Volatile var screenOnFreezesSinceVisit = 0; private set
+    /** The ticker already announced that the last screen-on freeze went stale (so the banner re-reads once). */
+    @Volatile private var staleAnnounced = false
     @Volatile private var pm: android.os.PowerManager? = null
     @Volatile private var app: Context? = null
     fun init(ctx: Context) {
@@ -87,38 +97,100 @@ object Liveness {
     }
 
     private fun interactive(): Boolean = runCatching { pm?.isInteractive }.getOrNull() ?: true
-    private var ticker: Thread? = null
+    private var tickerHandle: com.kilon.agentvscreen.core.LoopWatchdog.Handle? = null
 
-    fun foregroundOk() { foreground = true; foregroundError = null }
-    fun foregroundFailed(why: String) {
-        foreground = false; foregroundError = why
+    private val changes = StateRevision()
+    internal val revision = changes.changes
+
+    @Synchronized fun foregroundOk() {
+        if (foreground && foregroundError == null) return
+        foreground = true; foregroundError = null
+        changes.changed()
+    }
+    @Synchronized fun foregroundFailed(why: String) {
+        if (foreground || foregroundError != why) {
+            foreground = false; foregroundError = why
+            changes.changed()
+        }
         AppLogger.warning("Liveness", "not a foreground service: $why")
     }
-    fun serviceGone() { foreground = false }
+    @Synchronized fun serviceGone() {
+        if (!foreground) return
+        foreground = false
+        changes.changed()
+    }
 
     @Synchronized fun start() {
-        if (ticker?.isAlive == true) return
-        ticker = Thread({
+        if (tickerHandle?.alive == true) return
+        tickerHandle = com.kilon.agentvscreen.core.LoopWatchdog.process.startLoop(
+            name = "vscreen-liveness",
+            critical = true,
+            priority = Thread.MAX_PRIORITY,
+        ) { ctx ->
             var last = SystemClock.uptimeMillis()
             var wasOn = interactive()
-            while (true) {
-                try { Thread.sleep(1_000) } catch (_: InterruptedException) { return@Thread }
+            var wasKept = kept()
+            while (ctx.active) {
+                Thread.sleep(1_000)
+                ctx.beat()
                 val now = SystemClock.uptimeMillis()
                 val gap = now - last - 1_000
                 last = now
                 val on = interactive()
+                val isKept = kept()
                 if (gap >= 3_000) {
                     freezes++; lastFreezeMs = gap; lastFreezeAt = SystemClock.elapsedRealtime(); lastFreezeWall = System.currentTimeMillis()
                     if (gap > longestFreezeMs) longestFreezeMs = gap
                     // On before and after the gap: the user was using the phone while we were frozen.
                     val screenOn = wasOn && on
-                    if (screenOn) { screenOnFreezes++; screenOnFreezesSinceVisit++; lastScreenOnFreezeMs = gap; lastScreenOnFreezeWall = lastFreezeWall }
-                    AppLogger.warning("Liveness", "process was frozen for ${gap / 1000}s (${if (screenOn) "screen on" else "screen off: ignored for setup"}, " +
+                    val counts = countsAgainstSetup(wasOn, on, wasKept, isKept)
+                    if (counts) noteScreenOnFreeze(gap, lastFreezeWall)
+                    val why = when {
+                        !screenOn -> "screen off: ignored for setup"
+                        !counts -> "screen on, service asleep or not foreground: ignored for setup"
+                        else -> "screen on"
+                    }
+                    AppLogger.warning("Liveness", "process was frozen for ${gap / 1000}s ($why, " +
                         (if (AppFront.visible) "app in front" else "app in background") + ")")
                 }
-                wasOn = on
+                wasOn = on; wasKept = isKept
+                announceStale(System.currentTimeMillis())
             }
-        }, "vscreen-liveness").apply { isDaemon = true; priority = Thread.MAX_PRIORITY }.also { it.start() }
+        }
+    }
+
+    /** The service is up and runs as a foreground service: the process is meant to keep running. */
+    private fun kept(): Boolean = HostService.isAlive && foreground
+
+    /**
+     * 2.0.5: whether a measured freeze says the background setting is wrong. Only when the screen stayed on and the
+     * service kept the process running as a foreground service on both sides of the gap: a sleeping service (on demand)
+     * or a failed foreground start (its own warning, not_foreground_service) leaves an ordinary background process
+     * that the system is allowed to freeze.
+     */
+    internal fun countsAgainstSetup(screenOnBefore: Boolean, screenOnAfter: Boolean, keptBefore: Boolean, keptAfter: Boolean): Boolean =
+        screenOnBefore && screenOnAfter && keptBefore && keptAfter
+
+    /**
+     * 2.0.5: a screen-on freeze older than this no longer holds the warning up by itself. A vendor manager that still
+     * freezes the app does it again within minutes of the user leaving it, which brings the warning straight back.
+     */
+    internal const val FRESH_MS = 30 * 60_000L
+
+    @Synchronized internal fun noteScreenOnFreeze(gap: Long, wallAt: Long) {
+        screenOnFreezes++; screenOnFreezesSinceVisit++; lastScreenOnFreezeMs = gap; lastScreenOnFreezeWall = wallAt
+        staleAnnounced = false
+        changes.changed()
+    }
+
+    /** Once the last screen-on freeze goes stale, tell readers once, so the banner drops it without a restart. */
+    private fun announceStale(nowWall: Long) {
+        if (staleAnnounced || screenOnFreezes == 0 || nowWall - lastScreenOnFreezeWall < FRESH_MS) return
+        synchronized(this) {
+            if (staleAnnounced) return
+            staleAnnounced = true
+            changes.changed()
+        }
     }
 
     private fun visitedAt(): Long = app?.let { prefs(it).getLong("vendor_bg_visited", 0L) } ?: 0L
@@ -130,14 +202,19 @@ object Liveness {
      * (1.1.7 fix: the banner used a separate 10-minute window and so stayed up after the user had fixed the setting,
      * while the setup item already showed it done.)
      */
-    fun frozenUnresolved(): Boolean = screenOnFreezes > 0 && lastScreenOnFreezeWall > visitedAt()
+    fun frozenUnresolved(): Boolean =
+        unresolved(screenOnFreezes, lastScreenOnFreezeWall, visitedAt(), System.currentTimeMillis())
+
+    /** [frozenUnresolved] as a plain rule: a counted freeze, after the last time it was handled, and still fresh. */
+    internal fun unresolved(count: Int, lastFreezeWall: Long, handledAt: Long, nowWall: Long): Boolean =
+        count > 0 && lastFreezeWall > handledAt && nowWall - lastFreezeWall < FRESH_MS
 
     /** What the user should know, or null when all is well. */
     fun problem(): String? = when {
         !HostService.isAlive -> null
-        !foreground -> run { val why = foregroundError ?: tr("原因未知", "unknown reason"); tr("服务没能成为前台服务（$why），切到后台后系统会冻结或杀掉它。打开一次本应用会自动补上。", "The service could not become a foreground service ($why), so the system freezes or kills it in the background. Opening this app once fixes it.") }
-        frozenUnresolved() -> tr("亮屏时系统在后台冻结过本应用 $screenOnFreezesSinceVisit 次（最近一次 ${lastScreenOnFreezeMs / 1000} 秒）：冻结期间 agent 的命令会一直等，直到你打开本应用。", "With the screen on, the system froze this app in the background $screenOnFreezesSinceVisit times (last time ${lastScreenOnFreezeMs / 1000} s): while frozen, the agent's commands wait until you open this app.") +
-            tr("请在系统的后台管理里把 Agent-VScreen 设为“允许后台活动”。", "Set Agent-VScreen to \"allow background activity\" in the system's background management.")
+        !foreground -> run { val why = foregroundError ?: tr(S.liveness_unknown_reason); tr(S.liveness_the_service_could_not_become, why) }
+        frozenUnresolved() -> tr(S.liveness_with_the_screen_on_the, screenOnFreezesSinceVisit, lastScreenOnFreezeMs / 1000) +
+            tr(S.liveness_set_agent_vscreen_to_allow)
         else -> null
     }
 
@@ -148,7 +225,28 @@ object Liveness {
         return runCatching { JSONObject(raw).takeIf { it.optInt("port", 0) > 0 } }.getOrNull()
     }
 
-    fun json(): JSONObject = JSONObject()
+    /**
+     * 2.0.4 (issue #100): [json] in words, only what is unusual, for the feedback summary. The JSON listed every
+     * healthy watchdog with a raw timestamp, which told the reader nothing.
+     */
+    fun brief(includeOcr: Boolean = true): String {
+        val now = SystemClock.elapsedRealtime()
+        val parts = ArrayList<String>()
+        parts += if (foreground) "foreground service ok" else "NOT a foreground service (${foregroundError ?: "unknown"})"
+        if (freezes > 0) parts += "frozen by the system $freezes× (last ${lastFreezeMs / 1000} s, ${(now - lastFreezeAt) / 60_000} min ago; longest ${longestFreezeMs / 1000} s" +
+            (if (screenOnFreezes > 0) "; $screenOnFreezes with the screen on" else "") + (if (frozenUnresolved()) "; background setting not fixed" else "") + ")"
+        if (netBlocks > 0) parts += "network blocked $netBlocks× ($netBlocksAway in background)" + if (netBlocked) ", blocked now" else ""
+        ExitInfo.last?.let { parts += "previous exit: $it" }
+        val deaths = com.kilon.agentvscreen.core.ThreadGuard.deaths
+        if (deaths > 0) parts += "background thread deaths $deaths (last: ${com.kilon.agentvscreen.core.ThreadGuard.last})"
+        val bad = com.kilon.agentvscreen.core.LoopWatchdog.process.unhealthyCriticalNames()
+        if (bad.isNotEmpty()) parts += "unhealthy loops: " + bad.joinToString(", ")
+        if (includeOcr) com.kilon.agentvscreen.core.VScreenOcr.selfTestStatusJson(app)
+            .takeIf { it.optString("state") !in setOf("done", "idle", "running", "pending", "") }?.let { parts += "ocr self-test: $it" }
+        return parts.joinToString("\n")
+    }
+
+    fun json(includeOcr: Boolean = true): JSONObject = JSONObject()
         .put("foreground_service", foreground)
         .put("foreground_error", foregroundError ?: JSONObject.NULL)
         .put("frozen_count", freezes)
@@ -166,19 +264,21 @@ object Liveness {
         .put("previous_exit", ExitInfo.last ?: JSONObject.NULL)
         .put("background_thread_deaths", com.kilon.agentvscreen.core.ThreadGuard.deaths)
         .put("last_background_thread_death", com.kilon.agentvscreen.core.ThreadGuard.last ?: JSONObject.NULL)
+        .put("swallowed_total", Swallowed.totalCount())
+        .put("watchdogs", com.kilon.agentvscreen.core.LoopWatchdog.process.jsonArray())
         .put("gate", gateJson() ?: JSONObject.NULL)
-        .put("ocr_selftest", com.kilon.agentvscreen.core.VScreenOcr.selfTestStatusJson(app))
+        .also { if (includeOcr) it.put("ocr_selftest", com.kilon.agentvscreen.core.VScreenOcr.selfTestStatusJson(app)) }
 
     /**
      * Open the vendor page where an app is allowed to keep running in the background (launch manager / autostart);
      * fall back to the app's own settings page. Returns what was opened.
      */
     private val PAGES get() = listOf(
-            tr("荣耀 应用启动管理", "Honor App launch") to ComponentName("com.hihonor.systemmanager", "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
-            tr("华为 应用启动管理", "Huawei App launch") to ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
-            tr("小米 自启动管理", "Xiaomi Autostart") to ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
-            tr("OPPO 自启动", "OPPO Auto-launch") to ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
-            tr("vivo 后台高耗电", "vivo High background power use") to ComponentName("com.vivo.abe", "com.vivo.applicationbehaviorengine.ui.ExcessivePowerManagerActivity"),
+            tr(S.liveness_honor_app_launch) to ComponentName("com.hihonor.systemmanager", "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+            tr(S.liveness_huawei_app_launch) to ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+            tr(S.liveness_xiaomi_autostart) to ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
+            tr(S.liveness_oppo_auto_launch) to ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
+            tr(S.liveness_vivo_high_background_power_use) to ComponentName("com.vivo.abe", "com.vivo.applicationbehaviorengine.ui.ExcessivePowerManagerActivity"),
         )
 
     /** This phone's own background manager page (Honor / Huawei / Xiaomi / OPPO / vivo …), or null on stock Android. */
@@ -197,9 +297,22 @@ object Liveness {
         return visitedAt() > 0L && !frozenUnresolved()
     }
 
+    /**
+     * 2.0.5: the frozen warning was dealt with (the user went to the background settings, or the fix granted every
+     * exemption): it clears now, and only a new screen-on freeze brings it back. Before, only opening the settings page
+     * from the app cleared it, so the home card's own fix button left it up until the app restarted.
+     */
+    fun markHandled(ctx: Context) {
+        synchronized(this) {
+            if (prefs(ctx).edit().putLong("vendor_bg_visited", System.currentTimeMillis()).commit()) {
+                screenOnFreezesSinceVisit = 0
+                changes.changed()
+            }
+        }
+    }
+
     fun openBackgroundSettings(ctx: Context): String {
-        prefs(ctx).edit().putLong("vendor_bg_visited", System.currentTimeMillis()).commit()
-        screenOnFreezesSinceVisit = 0
+        markHandled(ctx)
         Tailnet.resetSilences()
         for ((label, cn) in PAGES) {
             val i = Intent().setComponent(cn).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -208,6 +321,6 @@ object Liveness {
         runCatching {
             ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
-        return tr("应用信息（在“电池”里选“不限制 / 允许后台活动”）", "App info (under Battery choose \"Unrestricted / allow background activity\")")
+        return tr(S.liveness_app_info_under_battery_choose)
     }
 }

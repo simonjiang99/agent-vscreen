@@ -126,16 +126,11 @@ class V200Beta16Test {
                 assertTrue(unconfirmed, unconfirmed.contains("box just typed into"))
                 assertFalse(unconfirmed, unconfirmed.contains("not on the screen"))
             }
-            // AgentGuide prompt & wait topic document that until text: ignores the typed box.
+            // AgentGuide prompt & wait topic document that until text: ignores the typed box (canonical English).
             val prompt = AgentGuide.prompt()
             val waitTopic = AgentGuide.topic("wait")!!
-            if (lang == I18n.Lang.ZH) {
-                assertTrue("ZH prompt should note text: ignores typed box", prompt.contains("刚输入的框"))
-                assertTrue("ZH wait topic should note text: ignores typed box: $waitTopic", waitTopic.contains("刚输入的框"))
-            } else {
-                assertTrue("EN prompt should note text: ignores typed box", prompt.contains("box just typed into"))
-                assertTrue("EN wait topic should note text: ignores typed box: $waitTopic", waitTopic.contains("box just typed into"))
-            }
+            assertTrue("($lang) prompt should note text: ignores typed box", prompt.contains("box just typed into"))
+            assertTrue("($lang) wait topic should note text: ignores typed box: $waitTopic", waitTopic.contains("box just typed into"))
         }
     }
 
@@ -175,9 +170,9 @@ class V200Beta16Test {
                 assertNotNull("CLI compatibility broken for '$old'", CommandSpec.of(old))
                 assertNotNull("help <cmd> compatibility broken for '$old'", CommandSpec.helpFor(old))
             }
-            // Budget baseline check for total serialized tools/list payload (beta16 baseline: ZH 16,191 / EN 27,164 chars).
+            // Compact English tools/list payload stays well below the legacy 33.5K EN ceiling.
             val totalChars = tools.toString().length
-            val budget = if (lang == I18n.Lang.ZH) 18_000 else 30_000
+            val budget = 28_000
             println("MCP tools/list baseline ($lang): ${tools.length()} tools, $totalChars chars")
             assertTrue("($lang) tools/list grew past budget ($totalChars > $budget)", totalChars <= budget)
         }
@@ -255,10 +250,10 @@ class V200Beta16Test {
         )
     }
 
-    // ── Item 4: launch lists only 5 most recently used segment names without steps ──
+    // ── Item 4: entering an app lists only the most recently used segments without steps ──
 
     @Test
-    fun item4_launchLimitsSegmentsToFiveMostRecentNamesWithoutExpandingSteps() {
+    fun item4_entryLimitsSegmentsToMostRecentWithoutExpandingSteps() {
         val m = VScreenMap.AppMap(pkg = "com.example.shop")
         for (i in 1..15) {
             m.notes += VScreenMap.Note(id = i, text = "note-$i", at = 1_000L * i, appVersion = "1.0")
@@ -269,13 +264,11 @@ class V200Beta16Test {
                 steps = "tap Button$i; swipe up; tap Confirm$i",
                 at = 1_000L * i,
                 uses = i,
-                // Make seg-2, seg-4, seg-6, seg-7, seg-8 the 5 most recently used (out of insertion order).
                 lastUsedAt = when (i) {
                     2 -> 90_000L
                     4 -> 80_000L
                     6 -> 70_000L
                     7 -> 60_000L
-                    8 -> 50_000L
                     else -> 1_000L * i
                 },
             )
@@ -287,24 +280,15 @@ class V200Beta16Test {
 
         for (lang in listOf(I18n.Lang.ZH, I18n.Lang.EN)) {
             I18n.choice = lang
-            val lines = formatLaunchMapLines(m, verNow = "1.0")
-            val joined = lines.joinToString("\n")
-            // Notes capped at LaunchLimits.MAX_NOTES (12), overflow count reported.
-            assertTrue(joined, joined.contains("note-15"))
-            assertFalse(joined, Regex("""(?<!\d)1\. note-1(?!\d)""").containsMatchIn(joined))
-            assertTrue(joined, joined.contains("3"))
-
-            // Segments line lists ONLY the 5 most recent names, no expanded steps.
-            val segLine = lines.last()
-            for (recent in listOf("seg-2", "seg-4", "seg-6", "seg-7", "seg-8")) {
-                assertTrue("($lang) missing recent segment $recent in: $segLine", segLine.contains(recent))
-            }
-            for (older in listOf("seg-1", "seg-3", "seg-5")) {
-                assertFalse("($lang) older segment $older should not be listed in: $segLine", segLine.contains(older))
-            }
-            assertFalse("($lang) launch must not expand segment steps: $segLine", segLine.contains("tap Button"))
-            assertFalse("($lang) launch must not expand segment steps: $segLine", segLine.contains("swipe up"))
-            assertTrue("($lang) missing overflow hint for 3 remaining segments: $segLine", segLine.contains("3") && segLine.contains("note"))
+            val line = KeptRecall.entryLine(m.pkg, m, null) { false }!!
+            // Newest notes first, capped at KeptRecall.MAX_NOTES, overflow count reported.
+            assertTrue(line, line.contains("note-15") && line.contains("note-13"))
+            assertFalse(line, line.contains("note-12"))
+            assertTrue(line, line.contains("12"))
+            for (recent in listOf("seg-2", "seg-4", "seg-6", "seg-7")) assertTrue("($lang) missing $recent in: $line", line.contains(recent))
+            for (older in listOf("seg-1", "seg-3", "seg-5", "seg-8")) assertFalse("($lang) $older should not be listed in: $line", line.contains(older))
+            assertFalse("($lang) entry must not expand segment steps: $line", line.contains("tap Button") || line.contains("swipe up"))
+            assertTrue("($lang) launch Done no longer repeats notes", formatLaunchMapLines(m).isEmpty())
         }
     }
 
@@ -688,19 +672,15 @@ class V200Beta16Test {
         }
         assertTrue("English outputs contain fullwidth punctuation:\n${violations.joinToString("\n")}", violations.isEmpty())
 
-        // Both ZH and EN identity guidance accurately distinguish per-agent items from shared notes/segments,
-        // and the core guide remains within CORE_GUIDE_MAX_TOKENS in both languages.
-        I18n.choice = I18n.Lang.ZH
-        val zhMem = AgentGuide.memoryMcp()
-        assertTrue("ZH memory should state notes/segments are shared: $zhMem", zhMem.contains("应用笔记") && zhMem.contains("所有 agent 共享"))
-        val zhGuideTokens = Meter.of(AgentGuide.guide(), emptyList()).estTokens
-        assertTrue("ZH core guide tokens ($zhGuideTokens) exceeded ${AgentGuide.CORE_GUIDE_MAX_TOKENS}", zhGuideTokens <= AgentGuide.CORE_GUIDE_MAX_TOKENS)
-
-        I18n.choice = I18n.Lang.EN
-        val enMem = AgentGuide.memoryMcp()
-        assertTrue("EN memory should state notes/segments are shared: $enMem", enMem.contains("app notes") && enMem.contains("shared across all agents"))
-        val enGuideTokens = Meter.of(AgentGuide.guide(), emptyList()).estTokens
-        assertTrue("EN core guide tokens ($enGuideTokens) exceeded ${AgentGuide.CORE_GUIDE_MAX_TOKENS}", enGuideTokens <= AgentGuide.CORE_GUIDE_MAX_TOKENS)
+        // Canonical English identity guidance distinguishes per-agent items from shared notes/segments,
+        // and the core guide remains within CORE_GUIDE_MAX_TOKENS regardless of the app UI language.
+        for (lang in listOf(I18n.Lang.ZH, I18n.Lang.EN)) {
+            I18n.choice = lang
+            val mem = AgentGuide.memoryMcp()
+            assertTrue("($lang) memory should state notes/segments are shared: $mem", mem.contains("app notes") && mem.contains("shared across all agents"))
+            val tokens = Meter.of(AgentGuide.guide(), emptyList()).estTokens
+            assertTrue("($lang) core guide tokens ($tokens) exceeded ${AgentGuide.CORE_GUIDE_MAX_TOKENS}", tokens <= AgentGuide.CORE_GUIDE_MAX_TOKENS)
+        }
     }
 
     // ── Local port conflict forward-probe guidance & CLI install-time discovery ──
@@ -759,10 +739,11 @@ class V200Beta16Test {
 
         // CLI asset (`vscreen.sh`) reads install token before find_port, persists normalized base URL, and rescans on wake.
         val script = ctx.assets.open("cli/vscreen.sh").bufferedReader().use { it.readText() }
-        val tokIdx = script.indexOf("if [ \"\$1\" = \"install\" ] && [ -n \"\$2\" ]; then TOKEN=\"\$2\"; fi")
-        val findIdx = script.indexOf("if [ \"\$1\" = \"install\" ]; then find_port all; else find_port; fi")
-        assertTrue("vscreen.sh must load install token before running find_port", tokIdx in 1 until findIdx)
+        // install: the token (given or exchanged) is loaded, then the port span is scanned from the saved base URL.
+        val tokIdx = script.indexOf("TOKEN=\"\$tok\"; key_for_token")
+        val findIdx = script.indexOf("URL=\"\$BASE_URL\"; find_port all", tokIdx.coerceAtLeast(0))
+        assertTrue("vscreen.sh must load install token before running find_port", tokIdx > 0 && findIdx > tokIdx)
         assertTrue("vscreen.sh must persist SAVE_URL rather than shifted URL", script.contains("printf 'VSCREEN_URL=%s\\nVSCREEN_TOKEN=%s\\n' \"\$SAVE_URL\" \"\$tok\""))
-        assertTrue("vscreen.sh wake-up loop must rescan shifted ports", script.contains("URL=\"\$BASE_URL\"; find_port all; alive"))
+        assertTrue("vscreen.sh wake-up loop must rescan shifted ports", script.contains("sleep 2; URL=\"\$BASE_URL\"; find_port all"))
     }
 }

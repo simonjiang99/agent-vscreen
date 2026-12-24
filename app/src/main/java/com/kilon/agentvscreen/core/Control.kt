@@ -1,5 +1,6 @@
 package com.kilon.agentvscreen.core
 
+import com.kilon.agentvscreen.S
 import com.kilon.agentvscreen.cmd.Call
 import com.kilon.agentvscreen.core.BackgroundOperation.ActionError
 import com.kilon.agentvscreen.tr
@@ -66,7 +67,7 @@ object Control {
      */
     @Throws(ActionError::class)
     fun admitInput(checkPlan: Boolean = true) {
-        if (com.kilon.agentvscreen.host.ThermalGuard.locked) throw BackgroundOperation.ActionError("THERMAL_STOP", com.kilon.agentvscreen.host.ThermalGuard.reason())
+        if (com.kilon.agentvscreen.host.ThermalGuard.locked) com.kilon.agentvscreen.host.ThermalGuard.throwStopped()
         if (isUser()) return
         val s = BackgroundOperation.state.value
         val code = refusal(s.userStopped, s.takeoverSessionId != null, if (checkPlan) planned() else Long.MAX_VALUE, epoch) ?: return
@@ -75,10 +76,8 @@ object Control {
 
     fun message(code: String): String = when (code) {
         "USER_STOPPED" -> BackgroundOperation.userStoppedMessage()
-        "USER_TAKEOVER" -> tr("用户接管了副屏，这一步没有做（之后的步骤也不会做）。停下来告诉用户，等用户交还后先看一眼画面再继续",
-            "The user took over the screen; this step was not done (and the steps after it won't be). Stop and tell the user; once the user hands it back, look at the screen before going on")
-        "CONTROL_CHANGED" -> tr("这条命令执行期间用户接管或停止过副屏，页面可能已经变了，剩下的动作没有做。先看一眼现在的画面（act 不带步骤），再按新画面重发",
-            "The user took over or stopped the screen while this command ran, so the page may have changed; the rest of its actions were not done. Look at the screen now (act with no steps), then send what is still needed for the page you see")
+        "USER_TAKEOVER" -> tr(S.control_the_user_took_over_the)
+        "CONTROL_CHANGED" -> tr(S.control_the_user_took_over_or)
         else -> code
     }
 
@@ -86,11 +85,14 @@ object Control {
      * Tell the screen service about the change just made, in order with the user's touches (one serial thread), so
      * the user's first finger lands only after the agent's gesture in flight was cancelled.
      */
-    internal fun fence(displayId: Int?, e: Long, agentAllowed: Boolean) {
-        displayId ?: return
+    internal fun fence(displayId: Int?, e: Long, agentAllowed: Boolean, complete: ((Boolean) -> Unit)? = null) {
+        if (displayId == null) { complete?.invoke(false); return }
         UserTouch.inOrder {
-            VScreenRemoteDisplay.fence(displayId, e, agentAllowed)
-                .onFailure { com.kilon.agentvscreen.host.AppLogger.warning("Control", "fence $displayId failed: ${it.message}") }
+            // A control change can be enqueued late. It must never re-enable a stopped screen.
+            if (epoch != e) { complete?.invoke(false); return@inOrder }
+            val result = runCatching { VScreenRemoteDisplay.fence(displayId, e, agentAllowed).getOrThrow() }
+            result.onFailure { com.kilon.agentvscreen.host.AppLogger.warning("Control", "fence $displayId failed: ${it.techMessage()}") }
+            complete?.invoke(result.isSuccess && epoch == e)
         }
     }
 }

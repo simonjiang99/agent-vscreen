@@ -9,6 +9,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -27,8 +28,14 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <intent>
+            <action android:name="moe.shizuku.manager.intent.action.REQUEST_PERMISSION" />
+        </intent>
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="frb.axeron.manager" />
+        <package android:name="moe.shizuku.privileged.api.nightzuku" />
+        <package android:name="io.github.the0x01.shevery" />
+        <package android:name="com.nightzuku.manager" />
     </queries>
 
     <uses-sdk tools:overrideLibrary="rikka.shizuku.api,rikka.shizuku.provider,rikka.shizuku.shared,rikka.shizuku.aidl,top.yukonga.miuix.kmp.blur,top.yukonga.miuix.kmp.shader" />
@@ -52,6 +59,17 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- 2.0.2-beta2: a shared pack of routines and notes (KeptPack) opens the import preview; nothing is written before the user confirms. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/json" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:mimeType="application/json" />
             </intent-filter>
         </activity>
 
@@ -155,6 +173,17 @@
             android:authorities="${applicationId}.root"
             android:exported="true"
             android:multiprocess="false" />
+
+        <!-- 2.0.2-beta2: hands an exported pack to the share sheet (cache/share only). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/share_paths" />
+        </provider>
 
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

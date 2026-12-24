@@ -1,5 +1,7 @@
 package com.kilon.agentvscreen.host
 
+import com.kilon.agentvscreen.core.Clock
+import com.kilon.agentvscreen.S
 import com.kilon.agentvscreen.tr
 
 import android.app.Notification
@@ -18,6 +20,8 @@ import com.kilon.agentvscreen.api.ApiServer
 import com.kilon.agentvscreen.core.BackgroundOperation
 import com.kilon.agentvscreen.ui.MainActivity
 import com.kilon.agentvscreen.ui.Overlay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -36,7 +40,10 @@ object Fg {
  */
 class HostService : Service() {
     companion object {
-        @Volatile var isAlive = false; private set
+        private val running = MutableStateFlow(false)
+        internal val alive = running.asStateFlow()
+        val isAlive get() = running.value
+        internal fun setAliveForTest(v: Boolean) { running.value = v }
         @Volatile var server: ApiServer? = null; private set
         private const val CHANNEL = "agent_vscreen_host"
         private const val NOTE_ID = 7001
@@ -67,7 +74,7 @@ class HostService : Service() {
                 .onFailure {
                     // Android 12+ refuses to start a foreground service from the background (e.g. the process was
                     // restarted by the system). Opening the app starts it again (MainActivity.onResume).
-                    Liveness.foregroundFailed(tr("后台启动服务被系统拒绝：${it.javaClass.simpleName}", "The system refused to start the service in the background: ${it.javaClass.simpleName}"))
+                    Liveness.foregroundFailed(tr(S.host_service_the_system_refused_to_start, it.javaClass.simpleName))
                     AppLogger.warning("HostService", "start: ${it.message}")
                     startFromShell(ctx.applicationContext)
                 }
@@ -80,9 +87,14 @@ class HostService : Service() {
          * starts this app's own service.
          */
         private fun startFromShell(app: Context) {
+            Privileged.wakeRootIfNeeded(app, "shell start")
             Thread({
-                val until = android.os.SystemClock.elapsedRealtime() + 60_000L
-                while (!Privileged.isReady() && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(1_000)
+                val wait = Clock.Wait(60_000L)
+                while (!Privileged.isReady()) {
+                    val left = wait.remainingMs(1_000)
+                    if (left == 0L) break
+                    Thread.sleep(left)
+                }
                 if (!Privileged.isReady() || isAlive || ThermalGuard.locked) return@Thread
                 val r = runCatching {
                     com.kilon.agentvscreen.core.VScreenShell.run(arrayOf("am", "start-foreground-service", "-n", "${app.packageName}/${HostService::class.java.name}"), 6_000L)
@@ -92,6 +104,13 @@ class HostService : Service() {
         }
 
         fun stop(ctx: Context) { if (pending) stopWhenUp = true else ctx.stopService(Intent(ctx, HostService::class.java)) }
+
+        /** Re-post the foreground notification if running (e.g. after the user changes the notification close action). */
+        fun refreshNotification(ctx: Context) {
+            if (!isAlive) return
+            runCatching { liveInstance?.renotify() }
+        }
+        @Volatile private var liveInstance: HostService? = null
 
         /**
          * 1.4.0-beta5: the local server outlives the service unless the user turned it off. On demand, the app's
@@ -108,13 +127,28 @@ class HostService : Service() {
             return srv
         }
 
-        fun dropServer() = synchronized(this) { server?.onChange = null; server?.stop(); server = null }
+        @Volatile private var lastHeal = 0L
+
+        /**
+         * 2.0.1-beta1: make sure agents can connect now, in every mode but Off: the app came to the front, a local
+         * agent's wake broadcast arrived, or the app was updated. Creates the server if needed, and binds it again
+         * when its port does not answer (see [ApiServer.heal]). Off the main thread, at most every 5 s.
+         */
+        fun healServer(ctx: Context, why: String) {
+            val app = ctx.applicationContext
+            if (ServiceControl.now(app) == ServiceControl.State.BLOCKED || ThermalGuard.locked) return
+            val now = android.os.SystemClock.elapsedRealtime()
+            synchronized(this) { if (now - lastHeal < 5_000L) return; lastHeal = now }
+            Thread({ quiet("server-heal") { ensureServer(app).heal(why) } }, "vscreen-server-heal").apply { isDaemon = true }.start()
+        }
+
+        fun dropServer() = synchronized(this) { server?.onChange = null; server?.stop(); server?.discardRunHandles(); server = null }
 
         /** A request arrived while the service sleeps: wake it and wait up to 8 s for it (false: off, or it did not come). */
         fun wakeFor(ctx: Context, why: String): Boolean {
             if (!ServiceControl.wake(ctx, why)) return false
-            val until = android.os.SystemClock.elapsedRealtime() + 8_000L
-            while (!isAlive && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(100)
+            // Up to 8 s, counted in sleeps rather than clock reads, so a frozen or shadowed clock cannot make it wait forever.
+            for (i in 0 until 80) { if (isAlive) break; Thread.sleep(100) }
             return isAlive
         }
     }
@@ -133,7 +167,9 @@ class HostService : Service() {
             stopSelf()
             return
         }
-        isAlive = true
+        running.value = true
+        liveInstance = this
+        Privileged.wakeRootIfNeeded(applicationContext, "service start")
         Liveness.init(applicationContext)
         Liveness.start()
         goForeground()
@@ -153,43 +189,131 @@ class HostService : Service() {
         com.kilon.agentvscreen.core.VScreenOwnership.start(applicationContext)
         com.kilon.agentvscreen.core.VScreenOcr.maybeStartSelfTest(applicationContext)
         // 1.3 beta4: woken while hidden: go back once nothing needs the service (ServiceControl.shouldSleep).
+        val sleeperDog = com.kilon.agentvscreen.core.LoopWatchdog.process.registerExternal("vscreen-host-sleeper", critical = true)
+        sleeperWatchdog = sleeperDog
+        // 2.0.2-beta2: asked every 10 s, not every minute: on demand the service goes as soon as the agent is done
+        // (OnDemand), and the notification says what keeps it up when something does.
         sleeper = scope.launch {
-            while (true) {
-                kotlinx.coroutines.delay(60_000L)
-                PublicAccess.checkIdle(applicationContext)
-                if (ServiceControl.shouldSleep(applicationContext)) {
-                    AppLogger.info("HostService", "nothing needs the service: hidden again")
-                    BackgroundOperation.stopAndRelease(tr("用完了，自动收起", "Done: hidden again"))
-                    stopSelf(); break
+            var lastKeep: OnDemand.Keep? = null
+            var lastPublicCheck = 0L
+            try {
+                while (true) {
+                    kotlinx.coroutines.delay(OnDemand.CHECK_EVERY_MS)
+                    try {
+                        sleeperDog.beat()
+                        val t = Clock.monoMs()
+                        if (t - lastPublicCheck >= 60_000L) {
+                            lastPublicCheck = t
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                PublicAccess.checkIdle(applicationContext)
+                            }
+                        }
+                        val keep = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            ServiceControl.keptBy(applicationContext)
+                        }
+                        val sleepNow = keep == null && ServiceControl.now(applicationContext) == ServiceControl.State.HIDDEN
+                        if (sleepNow) {
+                            AppLogger.info("HostService", "nothing needs the service: hidden again")
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                BackgroundOperation.stopAndRelease(tr(S.host_service_done_hidden_automatically))
+                            }
+                            // Re-check after suspending: user may have switched to Always running or an agent woke it.
+                            val stillSleep = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                ServiceControl.shouldSleep(applicationContext)
+                            }
+                            if (!stillSleep) {
+                                lastKeep = null
+                                renotify()
+                                continue
+                            }
+                            stopSelf()
+                            break
+                        }
+                        if (keep != lastKeep) { lastKeep = keep; renotify() }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        if (t is VirtualMachineError) throw t
+                        val backoff = sleeperDog.recordError(t)
+                        if (backoff < 0L) break
+                        kotlinx.coroutines.delay(backoff)
+                    }
                 }
+            } finally {
+                if (!sleeperDog.tripped) sleeperDog.markStopped()
             }
         }
         // 1.1.6: the Stop lock and a hidden window are never silent: both live in the notification shade.
+        val watchDog = com.kilon.agentvscreen.core.LoopWatchdog.process.registerExternal("vscreen-host-watch", critical = true)
+        watchWatchdog = watchDog
         watch = scope.launch {
-            kotlinx.coroutines.flow.combine(
-                BackgroundOperation.state.map { Triple(it.userStopped, it.windowHidden && it.displayId != null, it.stoppedAt) }.distinctUntilChanged(),
-                Tailnet.status.map { it.state to it.ip }.distinctUntilChanged(),
-            ) { a, _ -> a }.collect { (stopped, _, _) -> renotify(); stoppedNote(stopped) }
+            try {
+                while (true) {
+                    try {
+                        kotlinx.coroutines.flow.combine(
+                            BackgroundOperation.state.map { Triple(it.userStopped, it.windowHidden && it.displayId != null, it.stoppedAt) }.distinctUntilChanged(),
+                            Tailnet.status.map { it.state to it.ip }.distinctUntilChanged(),
+                        ) { a, _ -> a }.collect { (stopped, _, _) ->
+                            try {
+                                watchDog.beat()
+                                renotify()
+                                stoppedNote(stopped)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (t: Throwable) {
+                                if (t is VirtualMachineError) throw t
+                                AppLogger.warning("HostService", "watch update failed: ${t.javaClass.simpleName}: ${t.message}")
+                                Swallowed.note("HostService:watch", t)
+                            }
+                        }
+                        break
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        if (t is VirtualMachineError) throw t
+                        val backoff = watchDog.recordError(t)
+                        if (backoff < 0L) break
+                        kotlinx.coroutines.delay(backoff)
+                    }
+                }
+            } finally {
+                if (!watchDog.tripped) watchDog.markStopped()
+            }
         }
     }
 
-    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main)
+    private val scope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() +
+            kotlinx.coroutines.Dispatchers.Main +
+            kotlinx.coroutines.CoroutineExceptionHandler { _, t ->
+                if (t is VirtualMachineError) throw t
+                AppLogger.error("HostService", "uncaught coroutine error", t)
+                Swallowed.note("HostService:scope", t)
+            },
+    )
     private var watch: kotlinx.coroutines.Job? = null
     private var sleeper: kotlinx.coroutines.Job? = null
+    private var watchWatchdog: com.kilon.agentvscreen.core.LoopWatchdog.ExternalHandle? = null
+    private var sleeperWatchdog: com.kilon.agentvscreen.core.LoopWatchdog.ExternalHandle? = null
     private var refusedBlocked = false
-    @Volatile private var beatThread: Thread? = null
+    @Volatile private var beatHandle: com.kilon.agentvscreen.core.LoopWatchdog.Handle? = null
 
     /** 2.0.0-beta2: periodic heartbeat to Gate off the main thread; stops when HostService is destroyed. */
     private fun startGateBeat() {
-        if (beatThread?.isAlive == true) return
-        beatThread = Thread({
-            while (!Thread.currentThread().isInterrupted && isAlive) {
+        if (beatHandle?.alive == true) return
+        beatHandle = com.kilon.agentvscreen.core.LoopWatchdog.process.startLoop(
+            name = "vscreen-gate-beat",
+            critical = true,
+            shouldRun = { isAlive },
+        ) { ctx ->
+            while (ctx.active) {
+                ctx.beat()
                 if (Privileged.isReady() && server?.usingGate == true) {
                     runCatching { com.kilon.agentvscreen.core.VScreenRemoteDisplay.gateBeat() }
                 }
-                try { Thread.sleep(1_000L) } catch (_: InterruptedException) { break }
+                Thread.sleep(1_000L)
             }
-        }, "vscreen-gate-beat").apply { isDaemon = true }.also { it.start() }
+        }
     }
 
     /**
@@ -200,20 +324,20 @@ class HostService : Service() {
         val nm = getSystemService(NotificationManager::class.java) ?: return
         if (!stopped) { nm.cancel(STOP_NOTE_ID); return }
         if (nm.getNotificationChannel(STOP_CHANNEL) == null)
-            nm.createNotificationChannel(NotificationChannel(STOP_CHANNEL, tr("AI 已停止", "AI stopped"), NotificationManager.IMPORTANCE_DEFAULT))
+            nm.createNotificationChannel(NotificationChannel(STOP_CHANNEL, tr(S.host_service_agent_stopped), NotificationManager.IMPORTANCE_DEFAULT))
         val allow = PendingIntent.getBroadcast(this, 3, Intent(this, NoteActions::class.java).setAction(ACTION_ALLOW), PendingIntent.FLAG_IMMUTABLE)
         val open = PendingIntent.getActivity(this, 4, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE, com.kilon.agentvscreen.ui.MainDisplay.options())
         val at = BackgroundOperation.state.value.stoppedAt.takeIf { it > 0 }?.let { java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(java.util.Date(it)) }
         val n = NotificationCompat.Builder(this, STOP_CHANNEL)
             .setSmallIcon(com.kilon.agentvscreen.R.drawable.ic_stat)
-            .setContentTitle(tr("已停止 AI", "AI stopped") + (at?.let { tr("（$it）", " ($it)") } ?: ""))
-            .setContentText(tr("agent 的操作会被拒绝，直到你点“允许继续”", "The agent's actions are refused until you tap \"Allow again\""))
-            .setStyle(NotificationCompat.BigTextStyle().bigText(tr("你在悬浮窗上按了“停止 AI”。在你允许之前，agent 的每个操作都会被拒绝，它也会被告知去找你。要让它继续，点下面的“允许继续”。", "You pressed \"Stop AI\" on the floating window. Until you allow it, every action of the agent is refused and it is told to come to you. To let it go on, tap \"Allow again\" below.")))
+            .setContentTitle(tr(S.look_agent_stopped) + (at?.let { tr(S.public_guide_text, it) } ?: ""))
+            .setContentText(tr(S.host_service_the_agent_s_actions_are))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(tr(S.host_service_you_tapped_stop_agent_on)))
             .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setColor(0xFFE5484D.toInt())
-            .addAction(0, tr("允许继续", "Allow again"), allow)
+            .addAction(0, tr(S.overview_resume_agent), allow)
             .build()
         com.kilon.agentvscreen.host.quiet("HostService:132") { nm.notify(STOP_NOTE_ID, n) }
     }
@@ -229,6 +353,7 @@ class HostService : Service() {
         // through the non-exported NoteActions BroadcastReceiver so uid 2000 callers cannot spoof user actions.
         // Started again (the user opened the app, boot, update): whatever failed before gets another go now.
         if (!Liveness.foreground) goForeground()
+        Privileged.wakeRootIfNeeded(applicationContext, "service restart")
         if (server?.running != true && server?.starting != true) server?.start(ApiConfig.port)
         startGateBeat()
         Presence.start(applicationContext) // the overlay permission may have arrived since
@@ -250,32 +375,56 @@ class HostService : Service() {
         com.kilon.agentvscreen.host.quiet("HostService:161") { getSystemService(NotificationManager::class.java)?.notify(NOTE_ID, notification()) }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        val cls = rootIntent?.component?.className
+        // Only act when the main app task was swiped away from Recents (never for secondary excluded activities).
+        if (cls != null && cls != MainActivity::class.java.name) return
+        CloseBehavior.onRecentsSwiped(applicationContext)
+    }
+
     override fun onDestroy() {
+        if (liveInstance === this) liveInstance = null
         if (refusedBlocked) {
             Liveness.serviceGone()
             super.onDestroy()
             return
         }
-        isAlive = false
-        beatThread?.interrupt(); beatThread = null
+        running.value = false
+        beatHandle?.stop(); beatHandle = null
         watch?.cancel(); sleeper?.cancel()
-        Tailnet.stop("service destroyed")
+        watchWatchdog?.markStopped(); watchWatchdog = null
+        sleeperWatchdog?.markStopped(); sleeperWatchdog = null
+        val mode = ServiceControl.now(this)
+        Tailnet.onServiceDestroyed(applicationContext, mode)
         PublicAccess.onServiceDestroyed(applicationContext)
         com.kilon.agentvscreen.host.quiet("HostService:167") { getSystemService(NotificationManager::class.java)?.cancel(STOP_NOTE_ID) }
         Overlay.detach()
         WaitingPill.detach()
         Presence.stop()
         // On demand the server (and Gate) stay so the next request wakes the service; off (BLOCKED), dropServer stops Gate too.
-        if (ServiceControl.now(this) == ServiceControl.State.BLOCKED) dropServer() else server?.onChange = null
+        if (mode == ServiceControl.State.BLOCKED) dropServer() else server?.onChange = null
         Liveness.serviceGone()
         if (!Prefs.serviceOn(this)) BackgroundOperation.setEnabled(false)
+        com.kilon.agentvscreen.host.quiet("HostService:model-release") { com.kilon.agentvscreen.core.ModelIdle.releaseAll() }
+        if (mode == ServiceControl.State.HIDDEN) {
+            runCatching { Wake.arm(applicationContext) }
+            ServiceControl.sleptOnDemand(applicationContext)
+        }
         super.onDestroy()
+    }
+
+    /** On demand, kept up by something that lasts (a watch, public access, the user's takeover…): say what. */
+    private fun onDemandNote(): String? {
+        if (!ServiceControl.awakeOnDemand(this)) return null
+        val k = ServiceControl.keptBy(this) ?: return null
+        return if (k in setOf(OnDemand.Keep.RECENT, OnDemand.Keep.SCREEN, OnDemand.Keep.TURN)) null else ServiceControl.keptText(k)
     }
 
     private fun notification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         if (nm?.getNotificationChannel(CHANNEL) == null)
-            nm?.createNotificationChannel(NotificationChannel(CHANNEL, tr("Agent-VScreen 服务", "Agent-VScreen service"), NotificationManager.IMPORTANCE_LOW))
+            nm?.createNotificationChannel(NotificationChannel(CHANNEL, tr(S.host_service_agent_vscreen_service), NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE, com.kilon.agentvscreen.ui.MainDisplay.options())
         val stop = PendingIntent.getBroadcast(this, 1, Intent(this, NoteActions::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
         val err = server?.lastError ?: Liveness.problem()
@@ -285,20 +434,19 @@ class HostService : Service() {
         val b = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(com.kilon.agentvscreen.R.drawable.ic_stat)
             .setContentTitle(when {
-                s.userStopped -> tr("Agent-VScreen · AI 已停止", "Agent-VScreen · AI stopped")
-                s.windowHidden && s.displayId != null -> tr("Agent-VScreen · AI 在后台工作（小窗已收起）", "Agent-VScreen · AI working in the background (window hidden)")
-                ServiceControl.awakeOnDemand(this) -> tr("Agent-VScreen · 被 agent 叫醒，用完自动收起", "Agent-VScreen · woken by an agent, hides again when done")
-                else -> tr("Agent-VScreen 服务运行中", "Agent-VScreen service running")
+                s.userStopped -> tr(S.host_service_agent_vscreen_agent_stopped)
+                s.windowHidden && s.displayId != null -> tr(S.host_service_agent_vscreen_agent_working_in)
+                ServiceControl.awakeOnDemand(this) -> tr(S.host_service_agent_vscreen_running_on_demand)
+                else -> tr(S.host_service_agent_vscreen_service_running)
             })
-            .setContentText(err ?: "$where · CLI / HTTP / MCP")
+            .setContentText(err ?: onDemandNote() ?: "$where · CLI / HTTP / MCP")
             .setContentIntent(open)
             .setOngoing(true)
         if (s.windowHidden && s.displayId != null)
-            b.addAction(0, tr("显示小窗", "Show window"), PendingIntent.getBroadcast(this, 5, Intent(this, NoteActions::class.java).setAction(ACTION_SHOW_WINDOW), PendingIntent.FLAG_IMMUTABLE))
-        else b.addAction(0, tr("查看副屏", "View screen"), PendingIntent.getActivity(this, 2, com.kilon.agentvscreen.ui.Surface.liveIntent(this), PendingIntent.FLAG_IMMUTABLE, com.kilon.agentvscreen.ui.MainDisplay.options()))
-        // 1.3.0: the button says what it does to remote access: with the built-in Tailscale on, hiding stops it.
+            b.addAction(0, tr(S.host_service_show_window), PendingIntent.getBroadcast(this, 5, Intent(this, NoteActions::class.java).setAction(ACTION_SHOW_WINDOW), PendingIntent.FLAG_IMMUTABLE))
+        else b.addAction(0, tr(S.host_service_view_screen), PendingIntent.getActivity(this, 2, com.kilon.agentvscreen.ui.Surface.liveIntent(this), PendingIntent.FLAG_IMMUTABLE, com.kilon.agentvscreen.ui.MainDisplay.options()))
         val remote = Tailnet.Mode.BUILTIN == com.kilon.agentvscreen.api.ApiConfig.tailnetMode
-        return b.addAction(0, if (remote) tr("关闭（远程断开）", "Off (remote goes offline)") else tr("关闭", "Off"), stop).build()
+        return b.addAction(0, CloseBehavior.notificationActionLabel(this, remote), stop).build()
     }
 }
 

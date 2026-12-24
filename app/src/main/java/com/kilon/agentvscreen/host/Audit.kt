@@ -1,6 +1,8 @@
 package com.kilon.agentvscreen.host
 
 import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.io.File
 
@@ -15,7 +17,13 @@ object Audit {
     private const val MAX = 1_000_000L
     @Volatile private var dir: File? = null
 
-    fun init(ctx: Context) { dir = File(ctx.filesDir, "audit").apply { mkdirs() } }
+    private val changes = MutableStateFlow(0L)
+    val revision = changes.asStateFlow()
+
+    @Synchronized fun init(ctx: Context) {
+        dir = File(ctx.filesDir, "audit").apply { mkdirs() }
+        changes.value++
+    }
 
     private val COND = Regex("(?i)\\b((?:text|gone):)((?:(?!\\s+or\\s|\\s+\\d+(?:\\.\\d+)?(?:ms|s|m)?(?:[;；\\n\"]|$))[^;；\\n\"<])+)")
     private val TYPE = Regex("(?i)(^|[;；\\n])(\\s*)(type\\+?|输入)\\s+((?:(?!\\s+until\\s)[^;；\\n])*)")
@@ -24,6 +32,8 @@ object Audit {
     fun redact(argv: List<String>): String {
         // 1.2.0-beta2: what was typed is removed everywhere in the command, not only after `type`: the same words
         // usually come back in the step's own `until text:…` and in --stop.
+        if (argv.firstOrNull() == "look" && argv.any { it == "--field" || it.startsWith("--field=") })
+            return "look --field <id>"
         val typed = argv.flatMap { a -> TYPE.findAll(a).map { it.groupValues[4].trim() } }.filter { it.isNotEmpty() }.distinct().sortedByDescending { it.length }
         return argv.joinToString(" ") { a ->
             var r = TYPE.replace(a) { m -> "${m.groupValues[1]}${m.groupValues[2]}${m.groupValues[3]} <${m.groupValues[4].trim().length} chars>" }
@@ -51,16 +61,23 @@ object Audit {
             val f = File(d, "audit.jsonl")
             if (f.length() > MAX) { File(d, "audit.1.jsonl").delete(); f.renameTo(File(d, "audit.1.jsonl")) }
             f.appendText(o.put("at", System.currentTimeMillis()).toString() + "\n")
+            changes.value++
         }
     }
 
-    /** The newest [n] entries, newest first. */
-    @Synchronized fun tail(n: Int = 200): List<JSONObject> {
-        val d = dir ?: return emptyList()
-        val lines = ArrayList<String>()
-        for (name in listOf("audit.1.jsonl", "audit.jsonl")) quiet("audit-read") { File(d, name).takeIf { it.isFile }?.readLines()?.let { lines += it } }
-        return lines.takeLast(n).reversed().mapNotNull { runCatching { JSONObject(it) }.getOrNull() }
+    /** The newest [n] entries, newest first. Parse after releasing the write/rotation lock. */
+    fun tail(n: Int = 200): List<JSONObject> {
+        val lines = synchronized(this) {
+            val d = dir ?: return emptyList()
+            RollingLogTail.newest(listOf(File(d, "audit.jsonl"), File(d, "audit.1.jsonl")), n) {
+                Swallowed.note("audit-read", it)
+            }
+        }
+        return lines.mapNotNull { runCatching { JSONObject(it) }.getOrNull() }
     }
 
-    @Synchronized fun clear() { dir?.listFiles()?.forEach { it.delete() } }
+    @Synchronized fun clear() {
+        dir?.listFiles()?.forEach { it.delete() }
+        changes.value++
+    }
 }

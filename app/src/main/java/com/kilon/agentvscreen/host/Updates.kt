@@ -1,5 +1,7 @@
 package com.kilon.agentvscreen.host
 
+import com.kilon.agentvscreen.core.Clock
+import com.kilon.agentvscreen.S
 import android.content.Context
 import com.kilon.agentvscreen.BuildConfig
 import com.kilon.agentvscreen.tr
@@ -44,7 +46,13 @@ object Updates {
     }
 
     /** Pure: is [r] on [c]? */
-    fun onChannel(r: Release, c: Channel): Boolean = c == Channel.BETA || (!r.prerelease && !r.version.contains('-'))
+    fun onChannel(r: Release, c: Channel): Boolean = when (c) {
+        Channel.STABLE -> !r.prerelease && !r.version.contains('-')
+        // 2.1.0-beta1: betas and release candidates only. An alpha (or any other label) is for testers who install it by hand.
+        Channel.BETA -> preLabel(r.version).let { it.isEmpty() || it.startsWith("beta") || it.startsWith("rc") }
+    }
+
+    private fun preLabel(v: String): String = v.trim().removePrefix("v").removePrefix("V").substringAfter('-', "").lowercase()
 
     /** Pure: the newest release on [c] that is newer than [current], else null. */
     fun pick(list: List<Release>, c: Channel, current: String): Release? =
@@ -54,17 +62,26 @@ object Updates {
     val newer = MutableStateFlow<Release?>(null)
     val checking = MutableStateFlow(false)
 
-    /** Version order: 1.3.0 > 1.3.0-beta19 > 1.3.0-beta2 > 1.2.9; a leading v is ignored. Pure. */
+    /**
+     * Version order: 1.3.0 > 1.3.0-rc1 > 1.3.0-beta19 > 1.3.0-beta2 > 1.3.0-alpha3 > 1.2.9; a leading v is ignored.
+     * Within a label only the number right after it counts (beta10.1 is beta10). Pure.
+     */
     fun compare(a: String, b: String): Int {
-        fun parts(v: String): Pair<List<Int>, Int> {
+        fun parts(v: String): Triple<List<Int>, Int, Int> {
             val s = v.trim().removePrefix("v").removePrefix("V")
             val main = s.substringBefore('-').split('.').map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
-            val pre = s.substringAfter('-', "").let { if (it.isEmpty()) Int.MAX_VALUE else it.filter(Char::isDigit).toIntOrNull() ?: 0 }
-            return main to pre
+            val pre = preLabel(s)
+            val channel = when {
+                pre.isEmpty() -> 3
+                pre.startsWith("rc") -> 2
+                pre.startsWith("beta") -> 1
+                else -> 0
+            }
+            return Triple(main, channel, pre.dropWhile { !it.isDigit() }.takeWhile(Char::isDigit).toIntOrNull() ?: 0)
         }
-        val (ma, pa) = parts(a); val (mb, pb) = parts(b)
+        val (ma, ca, pa) = parts(a); val (mb, cb, pb) = parts(b)
         for (i in 0 until maxOf(ma.size, mb.size)) { val x = ma.getOrElse(i) { 0 }; val y = mb.getOrElse(i) { 0 }; if (x != y) return x.compareTo(y) }
-        return pa.compareTo(pb)
+        return if (ca != cb) ca.compareTo(cb) else pa.compareTo(pb)
     }
 
     /** Releases from the GitHub API answer (drafts left out). Pure. */
@@ -87,7 +104,7 @@ object Updates {
                 setRequestProperty("User-Agent", "Agent-VScreen")
             }
             val code = c.responseCode
-            if (code != 200) return Outcome.Failed(tr("GitHub 回复 $code", "GitHub answered $code") + if (code == 403) tr("（查询太频繁，过一会儿再试）", " (too many checks, try again later)") else "")
+            if (code != 200) return Outcome.Failed(tr(S.updates_github_answered, code) + if (code == 403) tr(S.updates_too_many_checks_try_again) else "")
             val list = parse(c.inputStream.bufferedReader().use { it.readText() })
             prefs(ctx).edit().putLong("checked_at", System.currentTimeMillis()).apply()
             val ch = channel(ctx)
@@ -95,14 +112,14 @@ object Updates {
             return if (best != null) { newer.value = best; Outcome.Newer(best) }
             else { newer.value = null; Outcome.Latest(list.filter { onChannel(it, ch) }.maxWithOrNull { x, y -> compare(x.version, y.version) }?.version) }
         } catch (e: Exception) {
-            return Outcome.Failed(tr("连不上 GitHub（${e.javaClass.simpleName}）", "Could not reach GitHub (${e.javaClass.simpleName})"))
+            return Outcome.Failed(tr(S.updates_could_not_reach_github, e.javaClass.simpleName))
         } finally { checking.value = false }
     }
 
     /** At most once a day, quietly (the app's home calls it when opened). */
     fun checkDaily(ctx: Context) {
         val at = prefs(ctx).getLong("checked_at", 0L)
-        if (System.currentTimeMillis() - at < DAY_MS || checking.value) return
+        if (Clock.recentWallStamp(at, Clock.wallMs(), DAY_MS - 1) || checking.value) return
         Thread({ runCatching { check(ctx.applicationContext) } }, "vscreen-update-check").apply { isDaemon = true }.start()
     }
 }

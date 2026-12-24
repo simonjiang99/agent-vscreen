@@ -1,32 +1,222 @@
-# Earlier releases
+# Changelog
 
-For [1.4.2-beta3 (versionCode 54)](../README.md#whats-new-in-142-beta3), see the current beta notes. Changes on `main` since then come first.
+Full release history follows newest first. See also [GitHub Releases](https://github.com/kilolonion/agent-vscreen/releases) and [中文版本记录](CHANGELOG.zh-CN.md).
 
-## 2.0.0-beta8 (`v2.0` branch)
+## 2.1.0 (versionCode 114)
+
+Stable release uniting the 2.1.0 beta cycle (codes 110–113) with final UI alignment, progressive disclosure, display-binding reliability (#146 / #149), and real-device QA fixes.
+
+- **Unified native light-purple Miuix UI & icon hierarchy.** Unified Home, Connect, Public Access, Settings, Fullscreen, Teach Review, Ask, Strong Confirm, and Floating Window; replaced indented radio rows with fixed-inset animated `SelectRow`, added soft-lavender `SettingsIconBadge` icons across config pages and real app icons in Sound & App Rules, fixed Public Access check-card layout, padding, and URL wrapping, and trimmed redundant secondary labels throughout.
+- **On-Demand remote wake & lifecycle consistency (#145).** Privileged Gate (protocol 26) hosts Built-in Tailscale and Public MCP wake while On-Demand sleeps with single-owner switching; added Hide from Recents and unified per-entry close policies, manual agent-turn release/handover with `Turn`-identity isolation (no stale `BUSY` after handover), clean Always-On standby reset, and EOF disconnect forwarding across Gate (fresh daemon bound on upgrade to code 114).
+- **Canonical English agent prompts & fine-grained progressive disclosure.** English single source of truth for agent prompts, specs, codes, watches, and events; added `help <cmd> --opt` and `help codes <CODE>`, behavior-triggered hints (`field`, `popup`, `segment`, `hold`, `bare` even alongside `[Kept]` recall), channel-specific picture-delivery guidance (CLI path / MCP inline `type: "image"` / HTTP URL), `<screen-data>` isolation on short diffs and region zooms, `(x,y)` coordinates in `AMBIGUOUS` candidates, and `INPUT_BLOCKED_SCREEN_OFF` when tapping a sleeping blocked screen.
+- **Smart teach storyboards, visual icon library & non-blocking start checks.** Save cropped visual templates (`icon:<name>`) and preserve teach storyboards across `done`/`release`; numeric-keypad detection works with localized labels and live OCR, **warning (`NOT_AT_START`) with the full uncompacted storyboard (`vscreen_lesson_*.jpg`) instead of hard-blocking playback** so slightly different screens can still reuse segments; fixed stale motion masks hiding digits after relaunch.
+- **Display-binding, diagnostic & OAuth hardening (#146 / #149).** Hardened `VScreenRemoteDisplay` binding lifecycle (`bindGen` coalescing, off-main `PING`, explicit reconnect bypass), strict `op 7 -> 6 -> 0` Gate fallback, async startup leftover-hold cleanup, real `PING` checks in `fix`, unreadable task-list handling, deferred Public OAuth grant creation, `McpDiag` wire diagnostics, and guided feedback with `CrashStore`.
+
+## 2.1.0-beta4 (versionCode 113)
+
+Privileged Gate On-Demand wake for Built-in Tailscale & Public MCP (#145), manual agent-turn release & standby reset, deferred Public OAuth grant creation & MCP wire diagnostics, redesigned Help page, and canonical English agent prompts with transport-aware progressive disclosure.
+
+- **On-Demand Built-in Tailscale & Public MCP wake via Gate (#145).** Added two independent On-Demand wake toggles under Settings › General › Running & close behavior; the privileged Gate (protocol 26) allowlist-hosts `libtsbridge.so` / `libcloudflared.so` (with SELinux staging fallback, `tailscaled.state` Binder sync, and strict `APP / GATE` single-owner switching) to wake the sleeping app on remote or cloud requests.
+- **Manual agent release, standby reset, and pill alignment.** Added manual turn-release/handover controls on Home and agent screens; stopping and returning to Always On atomically resets turns, open task entries, pending prompts, and overlay dock/mini state; fixed status-pill optical vertical alignment.
+- **Deferred Public OAuth grant creation & `McpDiag` wire diagnostics.** Public OAuth creates token and grant records only after a verified `POST /oauth/token` PKCE exchange (eliminating orphan pairings when client callbacks fail); diagnostics record recent MCP handshakes and `content` block types/byte sizes.
+- **Help page redesign & Settings declutter.** Replaced the wall-of-text Help page with 3 quick-action tiles, 4 grouped sections, and Miuix bottom sheets with direct setting jumps; updated stale help copy and trimmed redundant secondary labels.
+- **Canonical English agent prompts & transport-aware progressive disclosure.** Removed the agent-reply-language setting and unified all agent prompts, command specs, codes, and API/MCP/CLI replies to English; added compact MCP `toolDescription` contracts for `act`/`note`/`teach`/`ask`, conditional MCP `guide` loading, deduplicated `teach` replies with safe-repeat and `NOT_AT_START` bounds, `changed = 113` ability refreshes for `ask`/`teach`/`notes`, remote HTTP `AgentNews` URL/signing preservation, and updated `vscreen.sh`, `API.md`, `docs/TASKS.md`, and ADRs.
+
+## 2.1.0-beta3 (versionCode 112)
+
+First public 2.1.0 pre-release: unified native light-purple Miuix design, Hide from Recents & per-entry close policies (#145), guided diagnostics & local auto-triage, visual icon library & smart teach storyboards, and hardened system-Tailscale On-Demand wake (PR #144).
+
+- **Hide from Recents & unified close behavior (#145).** Added Hide from Recents and customizable policies for Recents swipe, notification close, and background-screen `×` under Settings › General › Running & close behavior; On-Demand `endRun` preserves local Gate wake and booked schedules, and `onTaskRemoved` is ignored when hidden from Recents so swiping into Recents during a manual launch never kills the screen.
+- **Guided feedback, local auto-diagnosis, and crash trace persistence.** Replaced the cramped feedback dialog with a native Miuix page (`Route.Feedback`) featuring passive local triage (flagging Xiaomi/HyperOS Shizuku UserService timeouts, missing permissions, OS freezes, and recent crashes before filing), synchronous scrubbed fatal-crash persistence (`CrashStore`), deduplicated diagnostic headers, and readable English internal error logs instead of `<text N>` placeholders.
+- **Per-app visual icon library, smart teach storyboards, and widened `ask --field` / `look --field`.** Save cropped visual templates for icon-only/game buttons (`tap|until|if icon:<name>`) with thumbnails in Records › Routines; routine recording preserves start & progress storyboards across `done`/`release` for initial-state verification; result selection supports 1-tap smart selection, bottom titles, and region values.
+- **Unified native Miuix UI & Records › Routines redesign.** Unified Fullscreen, Teach Review, Ask, Strong Confirm, and Floating Window into native light-purple Miuix; added uniform soft-lavender icon badges across Settings; reorganized Records › Routines into per-app pages and Miuix bottom sheets; removed dead local/private query bloat.
+- **System Tailscale On-Demand wake & same-IP VPN rebind (PR #144, thanks @issoso).** Added atomic `GATE op 7` configuration, enforced a single tailnet listener owner (`OFF / APP / GATE`), tracked actual bound ports and `ifIndex` / `NetworkHandle` rebinds, and brought Gate tailnet preface reads inside HTTP timeout and idle eviction accounting.
+- **Reliability & thermal improvements.** Manual background-screen launch wakes On-Demand mode automatically; thermal stops pause watches instead of discarding them and resume after cooldown; fixed main-display `FLAG_SECURE` bleed, API 37 RGBX frame probing, On-Demand home self-wake, and beta update ordering.
+
+## 2.0.4 (versionCode 95)
+
+Stable release covering 2.0.4-beta1 to beta8 (code 87–94), plus:
+
+- **Remote access follows the service in On demand** (#126): built-in Tailscale and public access are online while the service runs, and public access no longer keeps an On demand service running; opening the access, remote or public pages wakes the service so checks and pairing work; stopping the service no longer turns public access off; the public page shows when it is online and can switch to Always running or a schedule.
+- **The local port stays up while On demand sleeps** (#135): the privileged helper has a `SLEEP` call (protocol 25) that releases all screens, gives back frozen apps and restores muted sound but keeps the process and Gate, so local MCP and HTTP clients wake the app instead of being refused; an older helper that does not know the call is ended as before.
+
+Summary of the betas: change the agent port in the app, focused feedback with privacy-preserving diagnostics (beta1, #100, #102); connection status on Connect, pages updating on change, elapsed-time waits, multi-session and continuation fixes, append-only event journal and one task-lifecycle table (beta2, #105–#109); a cleaner Connect page and records filter (beta3, #111); public MCP dynamic client registration, kept notes and lessons recalled, faster CI (beta4, #113–#116); frames on demand, compressed replies and byte counts (beta5, #118, #119); dead picture feed reconnect, Samsung Wake when needed tip (beta6, #121, #122); Spanish interface, closed loops from the current picture, pages that forbid screenshots, CLI NOT_READY, reading models freed when idle (beta7, #125, #127–#130); muting checked against what is heard (beta8, #133). Details below.
+
+## 2.0.4-beta8 (versionCode 94)
+
+- **Muting is checked against what is heard** (#133): muting sets a system switch, and a track that is already playing may only follow it when the app plays again. The players in `dumpsys audio` are now read back: App sound lists what is heard now, marks an app that is muted but still playing (pause and play again in the app), and lists sound from another package such as a game runtime with its own uid, which can be muted there; manual mute and `sound mute` say when the playing track was not stopped; `sound list` adds `heard`.
+
+## 2.0.4-beta7 (versionCode 93)
+
+- **Spanish interface** (#127): the app can be shown in Spanish.
+- **Closed loops start from the current picture** (#128): between commands the newest frame can be held back for up to a second; it is no longer dropped, each command and each closed-loop check (`until`) takes it first, and a pure-color hold keeps the last frame, so `press … hold until color:` right after the screen changed no longer lets go at once.
+- **Pages that forbid screenshots are not a picture fault** (#129): a flat picture over a readable page is checked for a window that forbids screenshots (FLAG_SECURE); such a page is not reconnected or reported, and `look` says why the picture is black. Otherwise only the silent reconnect runs by itself; detaching the picture (the app pauses briefly) runs only as `fix picture_stuck`.
+- **CLI: an unreachable phone gets no command** (#130): a connection that never came up within 5 s is reported as `NOT_READY … the command was not sent`, not `RESULT_UNKNOWN`; CI now runs the CLI tests.
+- **Reading models are unloaded when idle, one screen helper** (#125): the reading models (PP-OCR, the element detector, ML Kit) are released after 5 minutes without use in every service mode; a new screen helper takes over the port and the old one exits, so the port stays 18765.
+
+## 2.0.4-beta6 (versionCode 92)
+
+- **Dead picture feed reconnects** (#122): when the background screen's picture stays one flat color for 20 s while accessibility still reads at least 3 texts, the capture surface is handed to the display again (as is, then detached and given back, at most 3 times) without rebuilding the screen, so the app keeps its page. `status` warns `picture_stuck`, `fix picture_stuck` reconnects at once, and the diagnostic counts reconnects and recoveries.
+- **Samsung recommends Wake when needed** (#121): on Samsung phones Settings marks Wake when needed as recommended, and Keep on during tasks gets a hint that it can black out the background screen while the main screen is on; the diagnostic shows the One UI version and status lists the Samsung device tip.
+
+## 2.0.4-beta5 (versionCode 91)
+
+- **Frames on demand** (#118): between commands a background screen that keeps changing is converted about once a second (full rate during commands, takeover, lessons and boosts); the background reading no longer makes its own full-size copy; the PP-OCR sessions are closed when the service stops.
+- **Compressed replies and byte counts** (#119): replies that leave the phone (tailnet, public) go gzip-compressed when the client accepts it (not streams, pictures, loopback or small replies); the diagnostic's load section lists replies and bytes sent per local / tailnet / public.
+
+## 2.0.4-beta4 (versionCode 90)
+
+- **Public MCP sign-in prefers dynamic registration** (#113, #114): authorization server metadata no longer advertises CIMD, so clients register through `registration_endpoint` and the phone needs no outbound request to the client's site. URL `client_id`s are still resolved; `grant_types`/`response_types` are intersected with what the server supports, and a redirected metadata URL gets a readable authorize page in zh/en/ja. The pairing card leads with Returns to.
+- **Kept notes and lessons recalled** (#116): entering an app (however it was entered) lists its notes and lessons/segments with their calls in [Notes]; a lesson's start page suggests `use`; a stretch that goes wrong points at what is kept or at `teach`; `done` suggests a note after a step that worked only after a miss. `note` records the page it was written on.
+- **Faster CI** (#115): the device build compiles only what the emulators install; natives are cached by source hash; emulator jobs retry once; docs-only changes skip the matrix; tag releases reuse main's CI and Device results for the same commit and only sign.
+
+## 2.0.4-beta3 (versionCode 89)
+
+- **Cleaner Connect page** (#111): connection checks fold into one status row (Normal / Waiting for an agent / N need attention) and only checks that need the user are listed; every check, the manual checks and Check again move to a Connection status page. Short settings-style states; the always-true app installation row is gone.
+- **Records filter beside the title** (#111): list pages take a `titleEnd` control on the large title's line that moves into the bar when it folds; the agent filter uses it.
+- **Smaller fixes** (#111): agents that never connected no longer show progress chips; generated task titles space Latin app names from Chinese text; consistent "agent" wording.
+
+## 2.0.4-beta2 (versionCode 88)
+
+- **Connection status on the Connect page** (#108): service, port, permission, pairing and background screen readiness, each tappable when not ready; `vscreen --check` and install messages come from the shared text table (Chinese and English).
+- **Pages update when their data changes** (#107): Overview, Records and Schedules follow change signals instead of 2 s / 4 s polling and stop refreshing while not on screen; a 30 s pulse remains for settings without change callbacks.
+- **Clock changes no longer bend waits** (#106): screen queue, confirmations, asks, async tasks, MCP tasks, pairing window and OAuth codes measure elapsed time; dates on the wire and on disk stay wall time.
+- **Multi-session and continuation fixes** (#105): CLI pictures per connection and session; REST/MCP turn nested picture references into URLs / attachments; a phone approval starts the continuation; two connection slots reserved for control commands and per-session limits on long waits; `task runs`.
+- **Event journal** (#108, #109): append-only journal with snapshots instead of rewriting `events.json`; same delivery rules; an unreadable store is quarantined and rebuilt.
+- **Task lifecycle in one table** (#108): retention, capacity and cancellation for idempotent requests, async tasks and MCP tasks.
+
+## 2.0.4-beta1 (versionCode 87)
+
+- **Change the agent port in the app** (#102): Connect › On this phone edits the port (1024–65526, fallback span may not touch the internal 18775–18789 ranges); a running server and built-in Tailscale move to it at once. Agents already connected need the connect message copied again.
+- **Feedback that helps find the problem** (#100): "Report on GitHub" first asks what kind of problem it is (battery or heat, an action did nothing, cannot connect, crash or freeze, something else) and one line on what happened; the line becomes the issue title, and the summary holds only the diagnostics for that kind, with only what is unusual (a healthy watchdog list and the raw liveness JSON are gone).
+- **Diagnostics name busy processes**: which processes use the CPU (ours, anything shell or root started, anything hot), their average load, age and parent chain, marked ours / not ours; plus the battery, failed commands counted by verb and warnings and errors merged with counts.
+- **More privacy in reports**: commands are listed by verb and outcome only, never their arguments; words in the log in non-Latin scripts and other apps' package and process names are masked; "Copy diagnostics" is redacted like the GitHub report.
+
+## 2.0.3 (versionCode 86)
+
+Stable release covering 2.0.3-beta1 to beta4 (code 82–85), plus:
+
+- **The confirm button says why a touch was ignored** (#96, #98): when another app's window covers the strong-confirm button (L5, e.g. an eye-comfort filter) or the touch is not a finger on the touchscreen (L6), the button and page show the reason for 3 s and the audit log records `strong_confirm_obscured`; both protections are unchanged.
+
+Summary of the betas: thermal protection follows system thermal status with dwell and auto-recovery, default Relaxed (beta1, #82); screen-off wakes only the background screen and less background load on animated screens (beta2, #89); Root on-demand standby and stricter screen-off touch checks (beta3, #90); the background screen stays awake while the phone is locked (beta4, #95). Details below.
+
+## 2.0.3-beta4 (versionCode 85)
+
+- **Background screen stays awake while the phone is locked** (#93, #94 by @mteam88): with the phone locked the keyguard cuts every display group's timeout to 10 s, so the background screen went dark between steps and then hit "Repeated display wake suppressed". While work is pending and the phone is locked, the privileged service now refreshes only the virtual display's own power group every 5 s (`IPowerManager.userActivity` by displayId, never display 0). Targeted wakes no longer spend the key-wake budget and have their own loose cap (10 per 2 min, 3 s apart). Service protocol 24.
+
+## 2.0.3-beta3 (versionCode 84)
+
+- **Root mode resumes after on-demand standby** (#85 by @issoso): an on-demand or service-off stop puts an authorized Root daemon in a `SLEEPING` phase instead of `IDLE`, so status no longer reports `NEED_PERMISSION`; wake, turn-on, service start, connect and `fix` restart it; a delayed on-demand shutdown no longer fires after switching back to Always running. `status` reports standby and does not start Root.
+- **Screen-off touch checks** (#86 by @issoso): cached screen observations expire after 60 s and a positive one is forgotten on `launch`; a touch counts as reached only on a page/activity change, a 25% whole-screen change, a 3% change around the tap point (outside moving areas) or an 18% change for gestures, so carousels and countdowns no longer pass. An explicitly dropped touch or a zero-reaction tap is retried once (screen off: on the blocked route; phone on but locked: through an accessibility node action).
+
+## 2.0.3-beta2 (versionCode 83)
+
+- **Wake only the background screen while the phone is off** (#87, #88 by @zjc1772665101-source): in Wake when needed mode, a blocked touch first wakes only the virtual display's own power group (`IPowerManager.wakeUpWithDisplayId`), so the main screen stays off; the main-screen wake lock is the fallback where the system lacks the API or input does not recover within 0.8 s. Main-screen state now follows display 0. Steps report `via=wake_display`. Service protocol 23.
+- **Less heat on animated and game screens** (#83): background OCR backs off on a picture that never settles while no command runs (up to one reading every 8 s); with background recording off, at most one frame a second is kept between commands; waits ask for every frame only in their first 1.5 s; frame comparison reads rows instead of single pixels.
+
+## 2.0.3-beta1 (versionCode 82)
+
+- **Thermal protection no longer stops on ordinary warmth**: the policy follows Android's own thermal status and thermal headroom first, with a smoothed battery temperature only as a safety net; every tier needs its condition to last (30–60 s) and leaves with a margin, so brief warmth or a single vendor "severe" report does nothing. Relaxed (default) throttles and pauses OCR only at critical status / 50 °C and stops at emergency or 55 °C held 60 s (immediately at shutdown / 58 °C); Standard throttles at severe status / 100% thermal load / 47 °C and stops at critical or 52 °C held 60 s. The stop clears by itself after 60 s cool (180 s after a repeat within 1 hour); a lock persisted by an earlier run only counts time since the phone was last hot. Settings › Thermal protection: Relaxed / Standard / Off; `thermal` adds `mode`, `headroom`, `limited`, `ocr_paused`.
+
+## 2.0.2 (versionCode 81)
+
+Stable release covering 2.0.2-beta1 to beta3 (code 78–80); code unchanged from beta3.
+
+- **Handed-back apps return to full screen**: apps opened in a small window, split screen or picture-in-picture during a takeover are restored to full screen when they come back to the background screen; handing back from split screen moves only that app; an app moved to the phone screen from the full-screen page counts as yours; orientation syncs right after hand-back (beta1, #73).
+- **Import and export**: routines, agent scripts, notes and habits can be shared to other devices, saved as files, or imported from files and other apps, with a preview and name-conflict choices before import (beta2, #76, #78).
+- **On demand closes when done**: about 20 s after the agent finishes, the background screen and its apps close, then the service stops; takeover or viewing keeps it up, and Home and the notification say why; `release` also ends the turn (beta2, #77).
+- **More reliable text input**: the screen service writes the clipboard as shell and pastes, so input works without the app in front, in web fields and with the screen off; screens without their own focus (below Android 14) get focus for keys and paste; `type "text" paste|keys|a11y` picks the method, `type+` appends (beta2, #79).
+- **Overheat thresholds up 2 °C**: reduce load from 45 °C, pause OCR at 46 °C, auto stop at 47 °C (beta2, #75).
+- **Screen-off touch delivery is checked, not assumed**: on systems that drop background-screen touches with the phone screen off (e.g. HyperOS 3.0), the first touch checks whether it was dropped and switches to accessibility or Wake when needed; Wake waits up to 5 s for the screen to become interactive; `act` without steps starts no turn; `status` adds `screen_off.input_via` (beta3, #80, issue #48).
+- Japanese README (beta1).
+
+## 2.0.1 (versionCode 77)
+
+- **Stable release**: the 2.0.1-beta1 and 2.0.1-beta2 changes below, unchanged.
+
+## 2.0.1-beta2 (versionCode 76)
+
+- **Japanese UI, language follows the system**: added a Japanese UI (`assets/i18n/ja.json`, looked up by the English text); the default language follows the system (Japanese, Chinese, otherwise English).
+- **Clearer, standard wording**: statuses, setting names and descriptions use standard system wording (service modes Always running / On demand / Off; states Running / Standby / Connected); routines, watches, setup messages and setup codes are named consistently across Chinese, English and Japanese.
+- **Cleaner settings & consistent layout**: removed the duplicate Connect group from Settings and moved General before Recognition; shared `Edge` constants plus `DotLine`, `AvsField` and `SectionHeader` components align titles, edges, dotted cards, input fields and section entries across Home, Connect, Records and Settings; the home status pill folds to a dot on scroll; task details show only real frames.
+
+## 2.0.1-beta1 (versionCode 75)
+
+- **Long lists fold & UI fixes**: connected agents, tokens, temporary allowances, bookings, and watches show their first few rows when long; connected agents sort by most recently used; fixed `TaskTitleBar` collapsed placeholder dropping CJK font height metrics.
+- **About & quick feedback**: new Settings > About row opening the GitHub repository, and one-tap redacted diagnostics reporting from the diagnostics page.
+- **Token lifetime, optional one-time codes & sensitive clipboard**: new tokens are permanent by default, with 30 / 7 / 1-day expiry as options; for CLI, HTTP and Operit the wizard can instead issue memory-only 10-minute single-use `avc_...` codes for CLI (`VSCREEN_CODE`), HTTP, and Operit (`vscreen_configure`), redeemed via `POST /v2/pair/exchange` on local/Tailnet `ApiServer` only (never `PublicServer`); copied credentials and `VScreenTyping.pasteText` mark clipboard items with `android.content.extra.IS_SENSITIVE = true` and hide previews.
+- **Public MCP pairing, OAuth 2.1 CIMD & per-pairing isolation**: pairing cards show the source address, and requests beyond the open-card limit queue (cap 32) and can be found by code; added an optional 3-minute strict pairing window and authenticated-only 24h idle close; added **OAuth CIMD** (`client_id_metadata_document_supported: true`) with SSRF IP filtering plus pinned-IP TLS transport using original hostname SNI/certificate verification (blocking DNS rebinding) and a clear "Verified metadata document domain" badge; every approved pairing creates an isolated `GrantRecord` and public token (even under a shared CIMD URL); persisted device-only clients across restarts; added RFC 9207 `iss`, 30s single-retry refresh rotation grace, and redacted public 500/502 errors.
+- **Dual-stack MCP `2026-07-28`, `ext-tasks` & privileged/HTTP hardening**: full stateless MCP `2026-07-28` support (`server/discover` returning `supportedVersions` and `_meta serverInfo`, SEP-2243 header validation `-32020`, missing tasks capability `-32021`, unsupported version `-32022`, flat `CreateTaskResult` with `ttlMs`, inline terminal `result` on `tasks/get`, unified atomic `Phase` cancellation, safe multi-step `act` continuation preventing duplicate side effects) alongside legacy `initialize` compatibility; lookup-before-evict idempotency in `ApiServer`; `VScreenDisplayService` (protocol 19) caller UID enforcement on all transactions and pure-JVM `ExecAllowlist` with zero runtime `sh -c`; `HttpCore` monotonic deadlines, anti-smuggling checks, chunked SSE framing, and bounded 500-key rate limiting.
+- **Payment confirmation & screen-text isolation**: apps evaluate payment context from the same live observation (`contextEls`) as the tapped target; `ScreenText` sanitization, `<screen-data>` fencing, and strict separation between platform `Note.system_text` and third-party `screen_excerpts`.
+- **Screen-off routing, keep-awake, thermal protection & watchdogs (`#48`/`#60`/`#61`)**: added three-mode `PhoneScreenMode` and `InputReach`/`InputRoute` accessibility routing; `wakePhoneForInput` polls `InputReach.probeDirect` directly on the target virtual display and keeps plain `keepOnLock` strictly separate from `wakeInputLock`; passive read-only commands do not reopen turns; two-stage thermal hysteresis with persisted recovery baseline and toggleable hard-stop (`ThermalPage`); `LoopWatchdog` supervision for critical background loops in both app and privileged processes.
+- **Android 16/17 compatibility, CI supply-chain gates**: three-tier dynamic discovery for Shizuku, Sui, AXManager, Nightzuku, Shevery, and compatible forks plus hardened API 36/37 Root fallback; isolated release signing keys to the tag-only `release` GitHub environment (no manual approval step), pinned Actions to 40-char SHAs, added `DocsSyncTest`, `check_aoci_coverage.py`, 10 ADRs, and eval required-task gating (`T14a..T16a`) with `--times`-aware `compare.py`.
+
+## 2.0.0 (versionCode 74)
+
+- **Keep screen on during tasks**: optional setting (off by default) preventing the phone screen from timing out while an agent task is running and releasing immediately when it ends.
+- **Screen-off running on more phones**: refusing the always-unlocked display option no longer drops the background screen's own power group; diagnostics and status list any system-refused display options.
+
+## 2.0.0-beta16 (versionCode 73)
+
+- Cleaner `until text:` typing-wait diagnostics, leaner MCP `tools/list` (hiding deprecated `zoom`/`frames` aliases), shown-only `structuredContent` elements with structured byte metering, recent-5 segment listing on `launch`, OCR icon-noise absorption in clickable rows, `look --last` replay dedup matching `[Meanwhile]`, screen-scaled `spots`, compact `task recap`, English punctuation fixes, and two-tier soft OCR thermal throttling.
+
+## 2.0.0-beta15 (versionCode 72)
+
+- Live ticking countdowns on Waiting-for-you cards; turning the service Off ends the app process cleanly; clearer payment / temporary-allow / public no-system permission wording; improved `key esc` fallback, unconfirmed typing diagnostics, and trailing duration syntax for `swipe`/`drag`.
+
+## 2.0.0-beta14 (versionCode 71)
+
+- Full self-reported agent names preserved without 16-character truncation; annotated screenshots for Cloudflare Tunnel step 4 (Routes tab, Published application, Service URL form).
+
+## 2.0.0-beta13 (versionCode 70)
+
+- Inline public channel setup steps with deep links and official docs; top-of-screen bar when an agent waits for you (`user_on_phone` + `[Waiting for the user]` reply block); rewritten cloud agent onboarding covering web connectors, own MCP config, and RFC 8628 device flow.
+
+## 2.0.0-beta12 (versionCode 69)
+
+- Paste-and-save fields inline inside Cloudflare and ngrok setup steps; service Off stops public/remote access, schedules, and display service cleanly; thermal overheat protection; more reliable Back navigation, OCR stability, and `repeat N:` / unquoted offset step forms.
+
+## 2.0.0-beta11 (versionCode 68)
+
+- Agent elevation requests (`elevate` / `permissions`) with temporary or permanent fingerprint approval; Cloudflare Tunnel and ngrok public MCP channels with live self-test; RFC 8628 browserless device-code pairing; English agent replies by default (configurable in Settings › General); stricter payment checks on coordinate taps, mid-stretch rate checks, and effective public scope clamping.
+
+## 2.0.0-beta10 (versionCode 67)
+
+- Settings regrouped by Connections, Permissions, Background screen, Recognition & recording, General, Updates, and Records & diagnostics; standardized 6-row permission wording (App actions, Sensitive, Irreversible, Payments, System, High action rate).
+
+## 2.0.0-beta9 (versionCode 66)
+
+- Per-agent 6-row permission table (`Policy`: Look only / Steady / Easy / Full / Custom) where widening requires biometric confirmation and narrowing applies immediately; lighter one-tap confirmations for non-payment / non-widening prompts with this-turn / today ranges; 10-minute auth-code lifetime and source address in diagnostics.
+
+## 2.0.0-beta8 (versionCode 65)
 
 - Fixed built-in Tailscale (`GOOS=android`) missing the LocalAPI `cert/` route causing Funnel TLS handshake 404s, with active cert verification before reporting ready (`cert` intermediate state); reworked public access onboarding into a 5-item prerequisite checklist (`funnel-check`, one-tap fixes with `QueryFeature` URL / admin fallback + copyable `nodeAttrs`, auto-recheck on resume, once-only versioned risk consent); bucketed public rate limits and pairing caps by real client source (`ipn.FunnelConn.Src` → `X-AVS-Public-Src`, IPv4 `/32`, IPv6 `/64`) with coalesced pairing notifications; batched all unapproved strong-confirmation risk dimensions into one prompt with Standard (default) / Strict security levels, onboarding scope grant, and editable agent permissions; made `--hold` freeze and verify via `cgroup.events`/`wchan` before replying with upfront `HOLD_REFUSED` for system/persistent/IME/system-media processes and per-app circuit breaking; separated `until text:` timeout reasons (absent / pre-existing / `NOT_READ`); routed real Android Toast accessibility events into `Loud.TOAST` and removed OCR toast guessing; replaced open-loop `seek` with closed-loop numeric/adaptive search with start pre-check and per-read timeout; unified ONNX Runtime onto a shared non-spinning global pool with always-on 50-record diagnostics and 3-run detector verification sentinel; promoted peer connection methods, fixed display-cutout landscape floating window geometry, seamless fullscreen return, and mini-window toggles; added an in-app post-upgrade changelog bottom sheet shared with `AgentNews`; added `guide <topic>`, removed deprecated command suggestions, and excluded icon buttons from page titles.
 
-## 2.0.0-beta7 (`v2.0` branch)
+## 2.0.0-beta7 (versionCode 64)
 
-- Added public MCP access over official Tailscale Funnel (Headscale rejected upfront): dedicated loopback `PublicServer` (`127.0.0.1:18785`, constant-time `X-AVS-Public`, `/mcp` and OAuth 2.1 endpoints only), RFC 9728/8414/7591/8707 discovery and dynamic registration, PKCE S256 with 8-char pairing code and biometric/PIN strong confirmation (default `look`, `system` never granted, hold-to-confirm disabled), 1 h access tokens and 30 d rotating refresh tokens with reuse full-revocation, 4-point risk warning flow, ongoing Off notification, 24 h idle auto-close, auto-reset on app update, and prompt-injection notice in core `guide`.
+- Added public MCP access over official Tailscale Funnel (Headscale rejected upfront): dedicated loopback `PublicServer` (`127.0.0.1:18785`, constant-time `X-AVS-Public`, `/mcp` and OAuth 2.1 endpoints only), RFC 9728/8414/7591/8707 discovery and dynamic registration, PKCE S256 with 8-char pairing code and biometric/PIN strong confirmation (`system` never granted, hold-to-confirm disabled), 1 h access tokens and 30 d rotating refresh tokens with reuse full-revocation, risk warning flow, ongoing Off notification, 24 h idle auto-close, auto-reset on app update, and prompt-injection notice in core `guide`.
 
-## 2.0.0-beta5 (`v2.0` branch)
+## 2.0.0-beta6 (versionCode 63)
+
+- Added `StrongConfirm` and `StrongConfirmActivity` with `FLAG_SECURE`, `filterTouchesWhenObscured`, anti-tapjacking / anti-accessibility-click hardening, biometric/PIN verification (removing one-tap notification Allow buttons), multi-dimension `Risk` evaluation (`NEW_CLIENT`, `SCOPE_OPERATE`, `SCOPE_SYSTEM`, `HIGH_RISK`, `RATE`), and single-gate enforcement verified by `confirm_attack.py` emulator adversarial tests.
+
+## 2.0.0-beta5
 
 - Added `act --hold` and `note hold on|off` (Android 14+ post-reply app pause managed by the privileged Gate with automatic unhold before the next command, on timeout/takeover/release, or on app exit), short-range single-act rules `act --on "<cond> => <step>[ x1..x3]"` with shared persistence debounce and claimed BEFORE/AFTER windows, and first-line reply time hints (`X.Xs since last reply`) with a one-time `BEFORE` coaching note.
 
-## 2.0.0-beta4 (`v2.0` branch)
+## 2.0.0-beta4
 
 - Added closed-loop gestures (`press … hold until`, `drag … hold until`, `drag … seek until`) using existing `Probe` with region-only crop OCR (`readCrop`) and paused background OCR while fingers are down; added `GestureRecord` (pickup, follow, after-release `stayed`/`snapped_back`/`elsewhere`/`unknown`), `SNAP_BACK` loud reason, and fixed 4-cell drag strips in full replies.
 
-## 2.0.0-beta3 (`v2.0` branch)
+## 2.0.0-beta3
 
 - Added reply protocol v3 (`Loud`, short quiet replies when all actions meet expectations with escape hatches `act --full` / `note reply quiet|full` / auto-escalation, `PageBook` page cards, cropped change images at 960/360/640 px, event-based `[Meanwhile]` with toast and popup detection, 1200-token reply budget) and externalized session memory (turn counter, `task recap`, layered core + 8-topic `guide`).
 
-## 2.0.0-beta2 (`v2.0` branch)
+## 2.0.0-beta2
 
 - Added Gate in the privileged service process: holds the public loopback port and forwards raw TCP bytes to the app's internal port; wakes a frozen or force-stopped app within 3 s or returns `503 NOT_READY`, and cancels held agent fingers when heartbeats go stale.
 
-## 2.0.0-beta1 (`v2.0` branch)
+## 2.0.0-beta1
 
 - Added the evaluation harness (`:torture` 13 deterministic scenes and `tools/eval/` task runner) and reply cost metering (`meter` in JSON replies and step logs for characters, estimated tokens and image tokens), leaving text replies unchanged.
 

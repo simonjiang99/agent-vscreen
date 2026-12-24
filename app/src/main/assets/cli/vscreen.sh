@@ -6,20 +6,22 @@
 #   vscreen help all
 #
 # Requests are signed (the token itself is never sent; replies are checked) when sha256sum, shasum or openssl exists.
-# Pictures the command made are downloaded to $VSCREEN_SHOT_DIR and their paths printed in the text.
+# Pictures and last.txt are kept per connection and session. Run vscreen --shot-dir for the exact directory.
 # Config: ~/.config/agent-vscreen/env (written by `install`, same names), overridden by environment variables:
 #   VSCREEN_URL      default http://127.0.0.1:@@PORT@@
 #   VSCREEN_TOKEN    the access token shown in the app
 #   VSCREEN_SESSION  who owns the screen (default "default"; one session at a time)
-#   VSCREEN_SHOT_DIR where pictures go (default $TMPDIR/vscreen-shots or /tmp/vscreen-shots)
+#   VSCREEN_SHOT_DIR root for per-session folders (default $TMPDIR/vscreen-shots or /tmp/vscreen-shots)
 #   VSCREEN_SHOTS    "none" = do not download pictures (the text keeps their URLs)
-#   VSCREEN_SHOT_KEEP how many downloaded pictures to keep (default 40; all are removed after done / release)
+#   VSCREEN_SHOT_KEEP how many pictures to keep per session (default 40; removed on successful done / release)
 #   VSCREEN_NO_UPDATE  set = this script never replaces itself when the app is updated
 #   VSCREEN_PROXY    a proxy to reach the phone through (e.g. socks5h://127.0.0.1:1055 for a userspace Tailscale);
 #                    without it a remote address follows the usual http_proxy / no_proxy variables
 
 CLI_VERSION="@@VERSION@@"
 CLI_PORT="@@PORT@@"
+strict=
+if [ "$1" = "install" ] && [ "$2" = "--strict" ]; then strict=1; shift 2; set -- install "$@"; fi
 umask 077
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-vscreen"
 # The file holds the same names as the environment (VSCREEN_URL / VSCREEN_TOKEN); a variable already set wins.
@@ -28,13 +30,8 @@ conf() { [ -f "$CONF_DIR/env" ] && sed -n -e "s/^$1=//p" -e "s/^$1_SAVED=//p" "$
 URL="${VSCREEN_URL:-$(conf VSCREEN_URL)}"; URL="${URL:-http://127.0.0.1:$CLI_PORT}"
 BASE_URL="$URL"
 TOKEN="${VSCREEN_TOKEN:-$(conf VSCREEN_TOKEN)}"
-if [ "$1" = "install" ] && [ -n "$2" ]; then TOKEN="$2"; fi
 SESSION="${VSCREEN_SESSION:-default}"
-SHOT_DIR="${VSCREEN_SHOT_DIR:-${TMPDIR:-/tmp}/vscreen-shots}"
-
-if ! command -v curl >/dev/null 2>&1; then
-  echo "vscreen: «需要 curl（Termux: pkg install curl；Alpine: apk add curl；Debian: apt install curl）|needs curl (Termux: pkg install curl; Alpine: apk add curl; Debian: apt install curl)»" >&2; exit 3
-fi
+SHOT_ROOT="${VSCREEN_SHOT_DIR:-${TMPDIR:-/tmp}/vscreen-shots}"
 
 # 1.3: only the phone itself (127.0.0.1 / localhost) skips proxies. A remote phone is reached the way this machine
 # reaches anything (http_proxy / no_proxy), or through VSCREEN_PROXY; before, every proxy was ignored and callers that
@@ -55,18 +52,45 @@ if command -v sha256sum >/dev/null 2>&1; then sha() { sha256sum | cut -d' ' -f1;
 elif command -v shasum >/dev/null 2>&1; then sha() { shasum -a 256 | cut -d' ' -f1; }
 elif command -v openssl >/dev/null 2>&1; then sha() { openssl dgst -sha256 | sed 's/^.*= *//'; }
 else sha() { return 1; }; NOSIGN=1; fi
+key_for_token() {
 case "$TOKEN" in
   avs_*_*) KID=$(printf '%s' "$TOKEN" | cut -d_ -f2); SECRET=$(printf '%s' "$TOKEN" | cut -d_ -f3-) ;;
   *) KID=main; SECRET="$TOKEN" ;;
 esac
+K=
 [ -z "$NOSIGN" ] && K=$(printf '%s' "$SECRET" | sha)
+}
+key_for_token
 hex() { od -An -v -tx1 | tr -d ' \n'; }
+
+# Use the configured endpoint (not the discovered fallback port) so the directory is stable across reconnects.
+# Never put the credential or a caller-controlled path component in filenames. Unsigned clients fall back to
+# an exact encoding of the non-secret endpoint/key id/session tuple, split below the filename length limit.
+SESSION=$(printf '%s' "$SESSION" | LC_ALL=C tr -c 'A-Za-z0-9_.:-' '_' | cut -c1-64)
+shot_key=
+if [ -z "$NOSIGN" ] && [ -n "$K" ]; then
+  shot_key=$(printf '%s\000%s\000%s\000%s' "$BASE_URL" "$KID" "$SESSION" "$K" | sha)
+fi
+if [ -z "$shot_key" ]; then
+  # URLs may contain userinfo. It is not a local server identity and must not go into the cache path.
+  shot_endpoint=$(printf '%s' "$BASE_URL" | sed 's|^\([^:]*://\)[^/]*@|\1|')
+  shot_key="unsigned/$(printf '%s\000%s\000%s' "$shot_endpoint" "$KID" "$SESSION" | hex | sed 's/.\{80\}/&\//g;s/\/$//')/cache"
+fi
+case "$SHOT_ROOT" in /*) ;; *) SHOT_ROOT="$(pwd)/$SHOT_ROOT" ;; esac
+SHOT_DIR="$SHOT_ROOT/sessions/$shot_key"
+if [ "$1" = "--shot-dir" ] && [ "$#" -eq 1 ]; then printf '%s\n' "$SHOT_DIR"; exit 0; fi
+
+if ! command -v curl >/dev/null 2>&1; then
+  echo "vscreen: «需要 curl（Termux: pkg install curl；Alpine: apk add curl；Debian: apt install curl）|needs curl (Termux: pkg install curl; Alpine: apk add curl; Debian: apt install curl)»" >&2; exit 3
+fi
 
 # 1.4.0-beta15: on this phone the service takes the first free port of the ten from the set one (another app, or a
 # copy of the app in a parallel space, may hold the set port). Find it: the instance that holds THIS token answers
 # /v2/ping?me=<id>&n=<nonce> with sha256hex(K \n nonce \n ping \n K); nobody else can. A port that times out (a frozen
 # holder) ends the search during normal calls (the wake-up below handles a frozen app), while install / post-wake scans all.
+pidof_app() { sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "$@" | head -n1; }
 find_port() {
+  port_proven=; port_seen=; app_pid=; primary_error=
   [ -n "$NOSIGN" ] || [ -z "$TOKEN" ] && return 0
   case "$URL" in http://127.0.0.1:*|http://localhost:*) ;; *) return 0 ;; esac
   _b=${URL%:*}; _p0=${URL##*:}; _p0=${_p0%%/*}
@@ -78,12 +102,17 @@ find_port() {
     _p=$((_p0 + _i)); _i=$((_i + 1))
     [ $_p -gt 65535 ] && break
     _r=$(c -s -m 2 "$_b:$_p/v2/ping?me=$KID&n=$_n" 2>/dev/null); _rc=$?
-    case "$_r" in *"\"you\":\"$_w\""*) [ $_p -ne $_p0 ] && URL="$_b:$_p"; return 0 ;; esac
+    [ "$_i" -ne 1 ] || primary_error=$_rc
+    if [ "$_rc" -eq 0 ]; then
+      case "$_r" in *'"app":"agent-vscreen"'*) port_seen=1 ;; esac
+      case "$_r" in *"\"you\":\"$_w\""*)
+        URL="$_b:$_p"; port_proven=1; app_pid=$(printf '%s' "$_r" | pidof_app); return 0 ;;
+      esac
+    fi
     [ "$1" != "all" ] && [ $_rc -eq 28 ] && [ $_i -eq 1 ] && return 0
   done
   return 0
 }
-if [ "$1" = "install" ]; then find_port all; else find_port; fi
 
 # curl may receive an interim response or a proxy CONNECT response before the app's.
 http_status() { awk '/^HTTP\/[0-9.]+ / { code=$2 } END { sub(/\r$/, "", code); print code }' "$1"; }
@@ -134,21 +163,204 @@ skill_sync() {
   fi
 }
 
+# Loopback port discovery without a token yet (used before exchanging a one-time onboarding code).
+find_app_port() {
+  case "$URL" in http://127.0.0.1:*|http://localhost:*) ;; *) return 0 ;; esac
+  _b=${URL%:*}; _p0=${URL##*:}; _p0=${_p0%%/*}
+  case "$_p0" in ''|*[!0-9]*) return 0 ;; esac
+  _i=0
+  while [ $_i -lt 10 ]; do
+    _p=$((_p0 + _i)); _i=$((_i + 1))
+    [ $_p -gt 65535 ] && break
+    _r=$(c -s -m 2 "$_b:$_p/v2/ping" 2>/dev/null)
+    case "$_r" in *'"app":"agent-vscreen"'*) [ $_p -ne $_p0 ] && URL="$_b:$_p"; return 0 ;; esac
+  done
+  return 0
+}
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/vscreen.XXXXXX") || exit 3
+stage_bin=; stage_env=; exchanged=
+clean_temp() {
+  [ -z "$stage_bin" ] || rm -f "$stage_bin"
+  [ -z "$stage_env" ] || rm -f "$stage_env"
+  rm -rf "$tmp"
+}
+trap clean_temp EXIT
+trap 'exit 3' INT TERM
+: > "$tmp/empty"
+
+# cli-i18n:begin
+# Generated by tools/i18n/strings.py. Do not edit.
+connect_text() {
+  case "$1" in
+    cli_connect_authorized) printf '%s\n' '«手机已响应，授权验证通过。|The phone responded and authorization was verified.»' ;;
+    cli_connect_bad_proof) printf '%s\n' '«无法验证服务器响应的签名。|The server response signature could not be verified.»' ;;
+    cli_connect_blocked) printf '%s\n' '«手机尚未就绪。|The phone is not ready.»' ;;
+    cli_connect_cannot_write_config) printf '%s\n' '«无法写入配置文件。|The configuration file could not be written.»' ;;
+    cli_connect_cannot_write_directory) printf '%s\n' '«无法写入安装目录或配置目录。|The install or configuration directory cannot be written.»' ;;
+    cli_connect_cannot_write_executable) printf '%s\n' '«无法写入可执行文件。|The executable could not be written.»' ;;
+    cli_connect_code_consumed) printf '%s\n' '«一次性接入码已兑换，未保存新令牌。请在手机上处理未使用的配对，再生成新接入码。|The one-time code was exchanged, but no new token was saved. Review the unused pairing on the phone before requesting a new code.»' ;;
+    cli_connect_code_format) printf '%s\n' '«一次性接入码格式无效。|The one-time setup code format is invalid.»' ;;
+    cli_connect_code_rejected) printf '%s\n' '«一次性接入码无效、已过期或已使用。请在接入页生成新接入码。|The one-time setup code is invalid, expired, or already used. Generate a new code on the Connect page.»' ;;
+    cli_connect_denied) printf '%s\n' '«服务器拒绝了授权请求。请检查配对凭据和接入设置。|The server refused authorization. Check pairing credentials and access settings.»' ;;
+    cli_connect_download_failed) printf '%s\n' '«未能下载可执行文件，未替换现有文件。|The executable download failed. Existing files were not replaced.»' ;;
+    cli_connect_exchange_failed) printf '%s\n' '«未能兑换接入码。请检查手机服务、地址和端口。|The setup code could not be exchanged. Check the phone service, address, and port.»' ;;
+    cli_connect_install_ready) printf '%s\n' '«已连接：使用 vscreen help 查看用法。|Connected: use vscreen help for usage.»' ;;
+    cli_connect_legacy) printf '%s\n' '«已连接：此应用版本不支持就绪检查。|Connected: this app version does not support readiness checks.»' ;;
+    cli_connect_no_privilege) printf '%s\n' '«Shizuku 或 Root 权限不可用。请在手机的接入页检查权限。|Shizuku or Root access is unavailable. Check access settings on the phone.»' ;;
+    cli_connect_no_token) printf '%s\n' '«未配置接入令牌，未验证连接或授权。|No access token is configured. Connection and authorization were not verified.»' ;;
+    cli_connect_partial_install) printf '%s\n' '«已替换可执行文件，但未保存配置。|The executable was replaced, but the configuration was not saved.»' ;;
+    cli_connect_ready) printf '%s\n' '«手机已就绪，可接收命令。|The phone is ready to receive commands.»' ;;
+    cli_connect_ready_unknown) printf '%s\n' '«无法从手机响应确认就绪状态。|The phone response did not establish readiness.»' ;;
+    cli_connect_recheck) printf '%s\n' '«使用 vscreen --check 重新检查连接与就绪状态。|Use vscreen --check to verify the connection and readiness again.»' ;;
+    cli_connect_screen_not_checked) printf '%s\n' '«未检查副屏内容。|Screen contents were not checked.»' ;;
+    cli_connect_service_off) printf '%s\n' '«服务已关闭。请在手机上检查服务设置。|The service is turned off. Check the service settings on the phone.»' ;;
+    cli_connect_signed_download_failed) printf '%s\n' '«未能通过授权下载可执行文件，未替换现有文件。|The authenticated executable download failed. Existing files were not replaced.»' ;;
+    cli_connect_signing_needed) printf '%s\n' '«严格安装需要 sha256sum、shasum 或 openssl。|Strict installation requires sha256sum, shasum, or openssl.»' ;;
+    cli_connect_thermal) printf '%s\n' '«温控已暂停服务。请在手机上查看温控状态。|Thermal protection has paused the service. Check its status on the phone.»' ;;
+    cli_connect_unavailable) printf '%s\n' '«服务器已响应，但无法确认授权或就绪状态。|The server responded, but authorization and readiness could not be confirmed.»' ;;
+    cli_connect_unreachable) printf '%s\n' '«无法连接手机，未检查授权。请检查服务、地址和端口。|The phone could not be reached. Authorization was not checked; check the service, address, and port.»' ;;
+    cli_connect_unsigned) printf '%s\n' '«服务器已接受令牌，但未验证响应签名。|The server accepted the token, but the response was not verified by signature.»' ;;
+    cli_connect_user_stopped) printf '%s\n' '«agent 已被用户停止，请在手机上查看。|The user stopped the agent. Check it on the phone.»' ;;
+    cli_connect_verification_no_write) printf '%s\n' '«严格安装验证未通过，未替换现有文件。|Strict installation verification failed. Existing files were not replaced.»' ;;
+  esac
+}
+# cli-i18n:end
+
+# Readiness is separate from installation and does not run status, wake the phone or read the screen.
+# All 200 replies are checked by req() when signed; legacy status or an unsigned ping are not readiness evidence.
+check_connection() {
+  check_kind=unknown
+  if [ -z "$TOKEN" ]; then
+    connect_text cli_connect_no_token
+    connect_text cli_connect_screen_not_checked
+    return 2
+  fi
+  req GET "/v2/ready" "$tmp/empty" "$tmp/check.h" "$tmp/check.b" -m 5 2>/dev/null
+  _cr=$?
+  _cs=$(http_status "$tmp/check.h" 2>/dev/null)
+  case "$_cr:$_cs" in
+    0:200)
+      _compact=$(tr -d '[:space:]' < "$tmp/check.b")
+      case "$_compact" in
+        *'"ready":true,'*|*'"ready":true}'*) check_kind=ready ;;
+        *'"ready":false,'*|*'"ready":false}'*) check_kind=blocked ;;
+      esac
+      if [ -z "$NOSIGN" ]; then connect_text cli_connect_authorized; else connect_text cli_connect_unsigned; fi
+      case "$check_kind" in
+        ready) connect_text cli_connect_ready ;;
+        blocked)
+          connect_text cli_connect_blocked
+          _blocks=$(printf '%s' "$_compact" | sed -n 's/.*"blocking":\[\([a-z0-9_",]*\)\].*/\1/p' | cut -c1-250 | tr -d '"' | tr ',' ' ')
+          for _block in $_blocks; do
+            case "$_block" in
+              no_privilege) connect_text cli_connect_no_privilege ;;
+              service_off) connect_text cli_connect_service_off ;;
+              user_stopped) connect_text cli_connect_user_stopped ;;
+              thermal_stop) connect_text cli_connect_thermal ;;
+            esac
+          done ;;
+        *) connect_text cli_connect_ready_unknown ;;
+      esac
+      connect_text cli_connect_screen_not_checked
+      if [ -n "$NOSIGN" ] && [ -n "$strict" ]; then return 2; fi
+      [ "$check_kind" = ready ]; return $? ;;
+    0:404) if [ -n "$port_proven" ]; then
+        check_kind=legacy
+        connect_text cli_connect_legacy
+      else
+        connect_text cli_connect_unavailable
+      fi ;;
+    0:401|0:403) connect_text cli_connect_denied ;;
+    90:*) connect_text cli_connect_bad_proof ;;
+    0:*) connect_text cli_connect_unavailable ;;
+    *) connect_text cli_connect_unreachable ;;
+  esac
+  connect_text cli_connect_screen_not_checked
+  return 2
+}
+
+if [ "$1" = "--check" ] && [ "$#" -eq 1 ]; then
+  find_port all
+  check_connection
+  exit $?
+fi
+
+install_failed() {
+  connect_text "$1" >&2
+  if [ -n "$exchanged" ]; then connect_text cli_connect_code_consumed >&2; fi
+  exit 3
+}
+
 if [ "$1" = "install" ]; then
-  tok="$2"; dest="$3"
-  [ -n "$tok" ] || { echo "«用法: vscreen install <令牌> [安装目录]|usage: vscreen install <token> [install dir]»" >&2; exit 2; }
+  code=""; tok=""; dest=""
+  if [ -n "$VSCREEN_CODE" ]; then
+    code="$VSCREEN_CODE"; dest="$2"
+  else
+    case "$2" in
+      avc_*) code="$2"; dest="$3" ;;
+      *) tok="$2"; dest="$3" ;;
+    esac
+  fi
+  [ -n "$code$tok" ] || { echo "«用法: VSCREEN_CODE=<接入码> sh -s -- install [--strict] [安装目录] 或 vscreen install [--strict] <令牌> [安装目录]|usage: VSCREEN_CODE=<code> sh -s -- install [--strict] [dir] or vscreen install [--strict] <token> [dir]»" >&2; exit 2; }
+  if [ -n "$strict" ] && [ -n "$NOSIGN" ]; then
+    install_failed cli_connect_signing_needed
+  fi
   if [ -z "$dest" ]; then
     for d in "$PREFIX/bin" "$HOME/.local/bin" /usr/local/bin; do
       [ -n "$d" ] && [ "$d" != "/bin" ] || continue
       mkdir -p "$d" 2>/dev/null && [ -w "$d" ] && { dest="$d"; break; }
     done
   fi
-  [ -n "$dest" ] || { echo "vscreen: «找不到可写的安装目录，请指定：vscreen install <令牌> <目录>|no writable install dir found, give one: vscreen install <token> <dir>»" >&2; exit 2; }
-  # 1.4.0-beta7: which agent installed (the token's id, never its secret), so each agent has its own record.
-  tid=$(printf '%s' "$tok" | sed -n 's/^avs_\([a-z0-9]*\)_.*/\1/p')
-  c -fsS "$URL/cli?via=install&id=$tid" -o "$dest/vscreen" || { echo "vscreen: «下载失败：Agent-VScreen 在运行吗？|download failed: is Agent-VScreen running?»" >&2; exit 3; }
-  chmod +x "$dest/vscreen"
-  mkdir -p "$CONF_DIR"
+  [ -z "$dest" ] || case "$dest" in /*) ;; *) dest="$(pwd)/$dest" ;; esac
+  if [ -z "$dest" ] || ! mkdir -p "$dest" "$CONF_DIR" || [ -d "$dest/vscreen" ] || [ -d "$CONF_DIR/env" ]; then
+    install_failed cli_connect_cannot_write_directory
+  fi
+  stage_bin=$(mktemp "$dest/.vscreen.XXXXXX") || install_failed cli_connect_cannot_write_executable
+  stage_env=$(mktemp "$CONF_DIR/.env.XXXXXX") || install_failed cli_connect_cannot_write_config
+  if [ -n "$code" ]; then
+    case "$code" in
+      avc_*[!A-Za-z0-9_]*|*[!A-Za-z0-9_]*) connect_text cli_connect_code_format >&2; exit 2 ;;
+    esac
+    find_app_port
+    _ex="$tmp"
+    printf '{"code":"%s"}' "$code" > "$_ex/req"
+    c -sS -m 15 -X POST -H "Content-Type: application/json; charset=utf-8" -H "Accept: application/json" \
+      -D "$_ex/h" -o "$_ex/b" --data-binary "@$_ex/req" "$URL/v2/pair/exchange"
+    _rc=$?
+    _st=$( [ $_rc -eq 0 ] && http_status "$_ex/h" || echo 0 )
+    if [ "$_st" = "200" ]; then
+      tok=$(sed -n 's/.*"token":"\([^"]*\)".*/\1/p' "$_ex/b" | head -n1)
+    fi
+    if [ -z "$tok" ]; then
+      _err=$(sed -n 's/.*"code":"\([^"]*\)".*/\1/p' "$_ex/b" | head -n1)
+      if [ "$_err" = "CODE_INVALID_OR_EXPIRED" ] || [ "$_st" = "401" ]; then
+        connect_text cli_connect_code_rejected >&2
+      else
+        connect_text cli_connect_exchange_failed >&2
+      fi
+      exit 1
+    fi
+    exchanged=1
+  fi
+  TOKEN="$tok"; key_for_token
+  URL="$BASE_URL"; find_port all
+  check_connection > "$tmp/check.text"; check_rc=$?
+  if [ -n "$strict" ] && [ "$check_rc" -ne 0 ]; then
+    cat "$tmp/check.text" >&2
+    install_failed cli_connect_verification_no_write
+  fi
+  # A strict install fetches only the authenticated script. Default install keeps support for older phones.
+  if [ -n "$strict" ]; then
+    req GET /v2/cli "$tmp/empty" "$tmp/cli.h" "$stage_bin" -m 15 2>/dev/null
+    if [ $? -ne 0 ] || [ "$(http_status "$tmp/cli.h" 2>/dev/null)" != 200 ]; then
+      install_failed cli_connect_signed_download_failed
+    fi
+  else
+    tid=$(printf '%s' "$tok" | sed -n 's/^avs_\([a-z0-9]*\)_.*/\1/p')
+    c -fsS -m 15 "$URL/cli?via=install&id=$tid" -o "$stage_bin" || install_failed cli_connect_download_failed
+  fi
+  [ -s "$stage_bin" ] && chmod 700 "$stage_bin" || install_failed cli_connect_cannot_write_executable
   SAVE_URL="$BASE_URL"
   if [ -z "$NOSIGN" ]; then
     case "$BASE_URL" in http://127.0.0.1:*|http://localhost:*)
@@ -158,20 +370,61 @@ if [ "$1" = "install" ]; then
       esac ;;
     esac
   fi
-  printf 'VSCREEN_URL=%s\nVSCREEN_TOKEN=%s\n' "$SAVE_URL" "$tok" > "$CONF_DIR/env"
-  [ -n "$PROXY" ] && printf 'VSCREEN_PROXY=%s\n' "$PROXY" >> "$CONF_DIR/env"
-  chmod 600 "$CONF_DIR/env" 2>/dev/null
-  echo "«已安装：$dest/vscreen（令牌存在 $CONF_DIR/env）|Installed: $dest/vscreen (token saved in $CONF_DIR/env)»"
-  skill_sync show
+  (printf 'VSCREEN_URL=%s\nVSCREEN_TOKEN=%s\n' "$SAVE_URL" "$tok" &&
+    { [ -z "$PROXY" ] || printf 'VSCREEN_PROXY=%s\n' "$PROXY"; }) > "$stage_env" &&
+    chmod 600 "$stage_env" || install_failed cli_connect_cannot_write_config
+  mv -f "$stage_bin" "$dest/vscreen" || install_failed cli_connect_cannot_write_executable
+  stage_bin=
+  mv -f "$stage_env" "$CONF_DIR/env" || install_failed cli_connect_partial_install
+  stage_env=
+  cat "$tmp/check.text"
+  echo "«已安装：$dest/vscreen（令牌已安全存进 $CONF_DIR/env）|Installed: $dest/vscreen (token saved safely in $CONF_DIR/env)»"
+  [ -z "$strict" ] && skill_sync show
   case ":$PATH:" in *":$dest:"*) ;; *) echo "«注意：$dest 不在 PATH 里，用全路径调用或加进 PATH|Note: $dest is not on PATH; call it by full path or add it to PATH»" ;; esac
-  "$dest/vscreen" status >/dev/null 2>&1 && echo "«连接正常：vscreen help 看用法|Connected: vscreen help shows usage»" || echo "«已安装，但现在连不上：确认 App 里服务已启动|Installed, but it cannot connect now: check that the service is on in the app»"
+  case "$check_kind" in
+    ready) connect_text cli_connect_install_ready ;;
+    legacy) : ;;
+    *) connect_text cli_connect_recheck ;;
+  esac
   exit 0
 fi
 
-SESSION=$(printf '%s' "$SESSION" | sed 's/[^A-Za-z0-9_.:-]/_/g')
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/vscreen.XXXXXX") || exit 3
-trap 'rm -rf "$tmp"' EXIT INT TERM
-: > "$tmp/empty"
+find_port
+
+# For signed loopback calls, use the token proof before posting. Wake/re-discover only here, before any POST.
+# Old v2 apps that don't answer the challenge can still prove themselves via the signed CLI asset.
+verify_local() {
+  [ -z "$NOSIGN" ] && [ -n "$TOKEN" ] || return 0
+  case "$URL" in http://127.0.0.1:*|http://localhost:*) ;; *) return 0 ;; esac
+  [ -z "$port_proven" ] || return 0
+  if [ -z "$port_seen" ] && command -v am >/dev/null 2>&1; then
+    _wu=$(id -u 2>/dev/null); case "$_wu" in ''|*[!0-9]*) _wu=0 ;; esac; _wu=$((_wu / 100000))
+    _wb=$(am broadcast --user "$_wu" -n com.kilon.agentvscreen/.host.WakeReceiver -a com.kilon.agentvscreen.WAKE 2>&1)
+    case "$_wb" in *'data="blocked"'*)
+      echo 'vscreen: NOT_READY «用户关闭了服务，未发送命令。|The user turned the service off; the command was not sent.»' >&2
+      return 3 ;;
+    esac
+    for i in 1 2 3; do
+      sleep 2; URL="$BASE_URL"; find_port all
+      [ -z "$port_proven" ] || return 0
+      [ -z "$port_seen" ] || break
+    done
+  elif [ -z "$port_seen" ] && [ "$primary_error" = 28 ]; then
+    URL="$BASE_URL"; find_port all
+    [ -z "$port_proven" ] || return 0
+  fi
+  if [ -n "$port_seen" ] && req GET /v2/cli "$tmp/empty" "$tmp/verify.h" "$tmp/verify.b" -m 5 2>/dev/null &&
+     [ "$(http_status "$tmp/verify.h")" = 200 ]; then
+    port_proven=1; return 0
+  fi
+  if [ -n "$port_seen" ]; then
+    echo 'vscreen: BAD_TOKEN «未能验证手机实例，未发送命令。请从 App 重新复制接入配置。|Could not verify the phone instance; the command was not sent. Copy the connection settings again from the app.»' >&2
+  else
+    echo "vscreen: NOT_READY «Agent-VScreen 未就绪（$URL），未发送命令。请检查 App 首页的服务状态。|Agent-VScreen is not ready ($URL); the command was not sent. Check service status on the app home page.»" >&2
+  fi
+  return 3
+}
+verify_local || exit $?
 
 if [ "$1" = "events" ] && [ "$2" = "--raw" ]; then
   req GET "/v2/events?session=$SESSION&wait=${3:-0}" "$tmp/empty" "$tmp/h" "$tmp/b"; rc=$?
@@ -184,34 +437,34 @@ fi
 for a in "$@"; do
   if [ -z "$a" ]; then echo 00 >> "$tmp/body"; else printf '%s' "$a" | hex >> "$tmp/body"; echo >> "$tmp/body"; fi
 done
-# A frozen app still accepts the connection (the kernel does) but never answers: find out in 5 s, not minutes.
-# 1.3: on this phone, wake it first (an explicit broadcast thaws the process and starts the service), then try again.
-# 1.3 beta2: whether the connection itself was made is kept (time_connect): no connection = the phone is not
-# reachable (Tailscale node offline, network), which is not the same as an app that accepted it and stays silent.
-alive() { ct=$(c -s -m 5 -o "$tmp/ping" -w '%{time_connect}' "$URL/v2/ping"); }
-pidof_app() { sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "$1" 2>/dev/null | head -n1; }
-# 1.3 beta7: a command whose app dies on the way never gets an answer (the connection to a proxy or a userspace
-# Tailscale stays open). While it runs, look every 20 s: the app answering with another process id (it restarted), or
-# not answering three times in a row, ends the wait with a clear message instead of hanging for minutes.
-# 1.3.0: it runs with its output on /dev/null: a caller reading our output through a pipe waits until every holder
-# of that pipe is gone, and a sleeping watcher held it for up to 20 s after the command had finished.
+# Reuse the authenticated discovery PID when present. Otherwise the specified remote URL is not a port scan.
+# Defer watchdog I/O until the command is still awaiting a reply: five seconds if a ping just proved the app,
+# one second otherwise. Keep the existing 20-second periodic / three-miss liveness policy thereafter.
 watch_post() {
-  wp0=$(pidof_app "$tmp/ping"); miss=0
+  wp0=$app_pid; miss=0; first=1; delay=1
+  [ -z "$port_proven" ] || delay=5
   while kill -0 "$1" 2>/dev/null; do
-    # 1.3.0: one-second steps, so it ends within a second of the command (a lone `sleep 20` outlived it).
-    i=0; while [ $i -lt 20 ] && kill -0 "$1" 2>/dev/null; do sleep 1; i=$((i + 1)); done
+    i=0; while [ "$i" -lt "$delay" ] && kill -0 "$1" 2>/dev/null; do sleep 1; i=$((i + 1)); done
     kill -0 "$1" 2>/dev/null || break
-    if c -s -m 8 -o "$tmp/ping2" "$URL/v2/ping" 2>/dev/null; then
-      miss=0; wp=$(pidof_app "$tmp/ping2")
-      if [ -n "$wp0" ] && [ -n "$wp" ] && [ "$wp" != "$wp0" ]; then echo restarted > "$tmp/lost"; break; fi
+    to=8; [ -z "$first" ] || to=5
+    if c -sS -m "$to" -o "$tmp/ping2" "$URL/v2/ping" 2>/dev/null; then
+      # An HTTP refusal (e.g. busy) is still a response; only an app ping can supply a PID.
+      miss=0
+      if grep -q '"app":"agent-vscreen"' "$tmp/ping2"; then
+        wp=$(pidof_app < "$tmp/ping2")
+        if [ -n "$wp0" ] && [ -n "$wp" ] && [ "$wp" != "$wp0" ]; then echo restarted > "$tmp/lost"; break; fi
+        [ -n "$wp0" ] || wp0=$wp
+      fi
     else
-      miss=$((miss + 1)); [ $miss -ge 3 ] && { echo silent > "$tmp/lost"; break; }
+      if [ -n "$first" ] && [ -z "$port_proven" ]; then echo unreachable > "$tmp/lost"; break; fi
+      miss=$((miss + 1)); [ "$miss" -lt 3 ] || { echo silent > "$tmp/lost"; break; }
     fi
+    first=; delay=20
   done
   if [ -s "$tmp/lost" ]; then command -v pkill >/dev/null 2>&1 && pkill -P "$1" 2>/dev/null; kill "$1" 2>/dev/null; fi
 }
-# One request id for this command: if the connection breaks mid-way, the retry gets the result of the first run
-# instead of running the command a second time.
+# Never resend a POST after an ambiguous result, even with a request id: a new app process has no record of it.
+# The request id still appears in the server's receipt for manual reconciliation.
 rid="c$$-$(date +%s)-$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
 target="/v2/run?format=text&session=$SESSION&request_id=$rid"
 # 1.3 beta4: why a remote phone does not answer, as precisely as this machine can tell. With the tailscale command
@@ -226,78 +479,40 @@ remote_probe() {
   fi
 }
 remote_why() {
-  if [ "$1" = en ]; then
-    case $_rv in
-      up) echo "The phone is online in Tailscale, but Agent-VScreen does not answer: the app may be frozen or restarting. Ask the user to open Agent-VScreen." ;;
-      down) echo "The phone's Tailscale node is offline. Usually the user's choice, not a fault: the service is On demand (devices elsewhere cannot wake it; it is online during a booked window or after an agent on the phone woke it) or Off. Next: the phone is offline or the built-in Tailscale needs logging in again. Ask the user to open Agent-VScreen and read the state at the top of its home page; for access at any time, choose Always on with the power button." ;;
-      *) echo "The phone did not answer. Most likely the user's choice, not a fault: the service is On demand (devices elsewhere cannot wake it; it is online during a booked window) or Off. Next: the phone is offline, its built-in Tailscale logged out, or less often the system froze the app. Ask the user to open Agent-VScreen and read the state at the top of its home page; for access at any time, choose Always on with the power button." ;;
-    esac
-  else
-    case $_rv in
-      up) echo "手机在 Tailscale 上在线，但 Agent-VScreen 没有回应：可能被系统冻结或正在重启。请用户打开一次 Agent-VScreen。" ;;
-      down) echo "手机的 Tailscale 节点不在线。通常是用户的选择而不是故障：服务是“按需”（其它设备叫不醒它，只在预约时间里或手机上的 agent 叫醒后在线）或“关闭”。其次是手机没网，或内置 Tailscale 要重新登录。请用户打开 Agent-VScreen 看首页顶上的状态；要随时连得上，在右上角电源键里选“常驻”。" ;;
-      *) echo "手机没有回应。多半是用户的选择而不是故障：服务是“按需”（其它设备叫不醒它，只在预约时间里在线）或“关闭”。其次是手机没网、内置 Tailscale 掉了登录，少数情况是系统把 App 冻结了。请用户打开 Agent-VScreen 看首页顶上的状态；要随时连得上，在右上角电源键里选“常驻”。" ;;
-    esac
-  fi
+  case $_rv in
+    up) echo "The phone is online in Tailscale, but Agent-VScreen did not answer: the app may be frozen or restarting, or the privileged service may need a moment. Ask the user to open Agent-VScreen." ;;
+    down) echo "The phone's Tailscale node is offline. Usually a setting or state rather than a fault: the service is Off, or it is On demand without remote wake enabled under Settings > General > Running & close behavior (or the privileged service is not ready, the phone is offline, or Tailscale needs signing in again). Ask the user to check the top of Agent-VScreen's home page and Running & close behavior." ;;
+    *) echo "The phone did not answer. Usually a setting or state rather than a fault: the service is Off, or it is On demand without the matching remote wake toggle enabled under Settings > General > Running & close behavior (or the privileged service is not ready, the phone is offline, Tailscale signed out, or the OS froze the app). Ask the user to check Agent-VScreen's home page and Running & close behavior." ;;
+  esac
 }
-post() { req POST "$target" "$tmp/body" "$tmp/${1:-h}" "$tmp/${2:-b}" --connect-timeout 5 -H "Content-Type: application/x-vscreen-hex" -H "Accept: text/plain"; }
-# 1.3: the command and the liveness check go out together (before, the check came first and cost a round trip on
-# every command). If the check says the app is frozen, the command is abandoned, the app woken, and the command sent
-# again with the same request id (it runs once).
+post() { req POST "$target" "$tmp/body" "$tmp/h" "$tmp/b" --connect-timeout 5 -H "Content-Type: application/x-vscreen-hex" -H "Accept: text/plain"; }
 post & ppid=$!
-alive; pr=$?
-# 1.4.0-beta4: on this phone a refused connection (curl 7) means the app is not running at all (never opened since a
-# restart, or cleared by the system). That is woken the same way as a frozen one; before, it went straight to
-# "cannot reach", and agents told the user to repair something that was only switched off.
-case "$URL" in http://127.0.0.1:*|http://localhost:*) [ $pr -eq 7 ] && { refused=1; pr=28; } ;; esac
-if [ $pr -ne 28 ]; then watch_post $ppid </dev/null >/dev/null 2>&1 & wpid=$!; wait $ppid; rc=$?; kill $wpid 2>/dev/null; wait $wpid 2>/dev/null; sent=1
-  if [ -s "$tmp/lost" ]; then
-    case "$(cat "$tmp/lost")" in
-      restarted) echo "vscreen: APP_RESTARTED «这条命令执行中，手机上的 Agent-VScreen 重启了（可能被系统杀掉后又拉起），回复丢了。命令可能做了一部分：先 vscreen act 看一眼现在的画面再决定。|Agent-VScreen on the phone restarted while this command ran (likely killed by the system and started again); the reply was lost. The command may be partly done: look with vscreen act before going on.»" >&2 ;;
-      *) remote_probe 2>/dev/null; echo "vscreen: NOT_READY «这条命令执行中，手机连续 1 分钟没有回应，不再等了。命令可能做了一部分。$(remote_why)|The phone stopped answering for a minute while this command ran; stopped waiting. The command may be partly done. $(remote_why en)»" >&2 ;;
-    esac
-    exit 3
-  fi
-else command -v pkill >/dev/null 2>&1 && pkill -P $ppid 2>/dev/null; kill $ppid 2>/dev/null; wait $ppid 2>/dev/null; sent=; fi
-if [ $pr -eq 28 ]; then
+watch_post "$ppid" </dev/null >/dev/null 2>&1 & wpid=$!
+wait "$ppid"; rc=$?
+command -v pkill >/dev/null 2>&1 && pkill -P "$wpid" 2>/dev/null
+kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null
+# The POST sets a connect timeout and no overall one, so curl 28 means the connection was never made: the command was
+# not sent (2.0.4-beta7; it was reported as "may have executed" since beta2). Check this before $tmp/lost so a
+# concurrent watch_post probe cannot relabel a never-connected POST as "stopped answering during the command".
+if [ "$rc" -eq 28 ] && [ ! -s "$tmp/h" ]; then
   case "$URL" in
-    http://127.0.0.1:*|http://localhost:*)
-      if command -v am >/dev/null 2>&1; then
-        _wb=$(am broadcast -n com.kilon.agentvscreen/.host.WakeReceiver -a com.kilon.agentvscreen.WAKE 2>&1)
-        case "$_wb" in *'data="blocked"'*)
-          echo "vscreen: NOT_READY «用户关闭了 Agent-VScreen，叫不醒它。这是用户的选择，不是故障，不用修：请用户在 App 右上角的电源键里选“常驻”或“按需”。|The user turned Agent-VScreen off, so it cannot be woken. That is their choice, not a fault, and needs no repair: ask them to choose Always on or On demand with the power button at the top of the app.»" >&2
-          exit 3 ;;
-        esac
-        for i in 1 2 3; do sleep 2; URL="$BASE_URL"; find_port all; alive && { pr=0; break; }; done
-        [ $pr -eq 0 ] && echo "«（Agent-VScreen 刚才没有响应，已唤醒）|(Agent-VScreen was not answering; it was woken up)»" >&2
-      elif [ -z "$refused" ]; then
-        URL="$BASE_URL"; find_port all; [ "$URL" != "$BASE_URL" ] && alive && pr=0
-      fi ;;
+    http://127.0.0.1:*|http://localhost:*) echo "vscreen: NOT_READY «Agent-VScreen 5 秒内没有接受连接（$URL），命令没有发出：多半是系统把它冻结在后台了。请用户打开一次 Agent-VScreen。|Agent-VScreen did not accept the connection within 5 s ($URL); the command was not sent. The system most likely froze it in the background: ask the user to open Agent-VScreen once.»" >&2 ;;
+    *) remote_probe; echo "vscreen: NOT_READY «5 秒内连不上手机（$URL），命令没有发出。$(remote_why)|could not reach the phone within 5 s ($URL); the command was not sent. $(remote_why en)»" >&2 ;;
   esac
-fi
-# 1.3 beta5: a phone elsewhere that does not answer is never called "frozen" from here. Through a proxy (a userspace
-# Tailscale, a SOCKS / HTTP proxy) the connection is made to the proxy, so a made connection says nothing about the
-# phone; the likely causes are the remote ones (hidden, blocked, offline, logged out), with a ping to narrow them.
-if [ $pr -eq 28 ]; then
-  case "$URL" in
-    http://127.0.0.1:*|http://localhost:*) ;;
-    *) remote_probe; echo "vscreen: NOT_READY «5 秒内连不上手机（$URL）。$(remote_why)|could not reach the phone within 5 s ($URL). $(remote_why en)»" >&2
-       exit 3 ;;
-  esac
-fi
-if [ $pr -eq 28 ] && [ -n "$refused" ]; then
-  echo "vscreen: NOT_READY «Agent-VScreen 没在运行（用户还没打开它，或系统把它清掉了），叫也没叫起来。这不是故障，不用修：请用户打开一次 Agent-VScreen；手机重启过的话先启动 Shizuku。|Agent-VScreen is not running (the user has not opened it, or the system cleared it) and could not be started. This is not a fault and needs no repair: ask the user to open Agent-VScreen once; after a phone restart, start Shizuku first.»" >&2
   exit 3
 fi
-if [ $pr -eq 28 ]; then
-  echo "vscreen: NOT_READY «Agent-VScreen 5 秒没有响应，唤醒也没成功，多半是系统把它冻结在后台了。请用户打开一次 Agent-VScreen，按首页“后台运行受限”的提示允许它后台活动（荣耀/华为：应用启动管理 › 手动管理）。定时任务请先 vscreen schedule 预约时间。|Agent-VScreen did not answer for 5 s and could not be woken; the system most likely froze it in the background. Ask the user to open Agent-VScreen once and allow background activity as \"Background running restricted\" on its home page says (Honor/Huawei: App launch › Manage manually). For timed tasks, book the time with vscreen schedule first.»" >&2
+if [ -s "$tmp/lost" ] && [ "$rc" -ne 0 ]; then
+  case "$(cat "$tmp/lost")" in
+    restarted) echo "vscreen: APP_RESTARTED «执行时手机服务重启，结果未知，未重发。请核对收据或现场后再决定。|The app restarted during the command. Its outcome is unknown and the command was not resent. Check its receipt or the device before retrying.»" >&2 ;;
+    *) remote_probe 2>/dev/null; echo "vscreen: NOT_READY «执行时手机停止应答，结果未知，未重发。|The phone stopped answering during the command. Its outcome is unknown and the command was not resent.» $(remote_why en)" >&2 ;;
+  esac
+  echo "request_id=$rid" >&2
   exit 3
 fi
-# (the abandoned first try may still be writing its files: the second one uses its own)
-[ -z "$sent" ] && { post h1 b1; rc=$?; mv -f "$tmp/h1" "$tmp/h" 2>/dev/null; mv -f "$tmp/b1" "$tmp/b" 2>/dev/null; }
-case $rc in 18|52|56)
-  sleep 1
-  post; rc=$? ;;
+case "$rc" in
+  18|28|52|56)
+    echo "vscreen: RESULT_UNKNOWN «连接在收到完整回包前中断。命令可能已经执行，未重发。|The connection closed before a complete response. The command may have executed and was not resent.» request_id=$rid" >&2
+    exit 3 ;;
 esac
 if [ $rc -eq 90 ]; then
   echo "vscreen: «回复的校验不对：回复不是这台手机上的 Agent-VScreen 发出的，或在路上被改过。结果没有采用。|the reply failed verification: it did not come from Agent-VScreen on this phone, or it was changed on the way. The result was discarded.»" >&2
@@ -341,28 +556,39 @@ if [ -n "$srv" ] && [ "$srv" != "$CLI_VERSION" ] && [ -z "$VSCREEN_NO_UPDATE" ];
 fi
 exitc=$(tr -d '\r' < "$tmp/h" | sed -n 's/^[Xx]-[Vv][Ss]creen-[Ee]xit: *//p' | head -n1)
 imgs=$(tr -d '\r' < "$tmp/h" | sed -n 's/^[Xx]-[Vv][Ss]creen-[Ii]mages: *//p' | head -n1)
-if [ -n "$imgs" ] && [ "$VSCREEN_SHOTS" != "none" ]; then
-  mkdir -p "$SHOT_DIR"
-  old_ifs=$IFS; IFS=,
-  for n in $imgs; do
-    IFS=$old_ifs
-    case "$n" in vscreen_*.jpg) ;; *) continue ;; esac
-    if req GET "/v2/shot/$n" "$tmp/empty" "$tmp/h3" "$tmp/shot" && [ "$(http_status "$tmp/h3")" = 200 ] && [ -s "$tmp/shot" ]; then
-      mv -f "$tmp/shot" "$SHOT_DIR/$n" &&
-        sed "s|http[s]*://[^ ]*/v2/shot/$n|$SHOT_DIR/$n|g" "$tmp/b" > "$tmp/b2" && mv "$tmp/b2" "$tmp/b"
-    fi
-    IFS=,
-  done
-  IFS=$old_ifs
+if mkdir -p "$SHOT_DIR" 2>/dev/null; then
+  if [ -n "$imgs" ] && [ "$VSCREEN_SHOTS" != "none" ]; then
+    shot_path=$(printf '%s' "$SHOT_DIR" | sed 's/[\\&|]/\\&/g')
+    while [ -n "$imgs" ]; do
+      n=${imgs%%,*}
+      case "$imgs" in *,*) imgs=${imgs#*,} ;; *) imgs= ;; esac
+      case "$n" in vscreen_?*.jpg) ;; *) continue ;; esac
+      case "${n%.jpg}" in *[!A-Za-z0-9_-]*) continue ;; esac
+      if req GET "/v2/shot/$n" "$tmp/empty" "$tmp/h3" "$tmp/shot" && [ "$(http_status "$tmp/h3")" = 200 ] && [ -s "$tmp/shot" ]; then
+        mv -f "$tmp/shot" "$SHOT_DIR/$n" &&
+          sed "s|http[s]*://[^ ]*/v2/shot/${n%.jpg}\\.jpg|$shot_path/$n|g" "$tmp/b" > "$tmp/b2" && mv "$tmp/b2" "$tmp/b"
+      fi
+    done
+  fi
+  # Never overwrite another session's last output, nor expose a partially-written file.
+  if last=$(mktemp "$SHOT_DIR/.last.XXXXXX"); then
+    if ! cp "$tmp/b" "$last" || ! mv -f "$last" "$SHOT_DIR/last.txt"; then rm -f "$last"; fi
+  fi
+  case "$1" in
+    # An HTTP 200 can carry a business failure. Only explicit success may remove this session's ephemeral pictures;
+    # keep taught lesson storyboards (vscreen_lesson_*.jpg) so agents can still inspect or forward them after done.
+    done|release) if [ "$exitc" = "0" ]; then
+        for f in "$SHOT_DIR"/vscreen_*.jpg; do
+          case "$f" in "$SHOT_DIR"/vscreen_lesson_*.jpg) ;; *) rm -f "$f" 2>/dev/null ;; esac
+        done
+      fi ;;
+    *) keep=${VSCREEN_SHOT_KEEP:-40}
+       case "$keep" in *[!0-9]*|??????????*) keep=40 ;; esac
+       # Strip leading zeroes: some POSIX shells interpret them as octal in arithmetic.
+       keep=$(printf '%s' "$keep" | sed 's/^0*//')
+       # shellcheck disable=SC2012
+       ls -1t "$SHOT_DIR"/vscreen_*.jpg 2>/dev/null | tail -n +"$((${keep:-0} + 1))" | while IFS= read -r f; do rm -f "$f"; done ;;
+  esac
 fi
-mkdir -p "$SHOT_DIR" 2>/dev/null && cp "$tmp/b" "$SHOT_DIR/last.txt" 2>/dev/null
-# Pictures are kept for the recent commands only: at most $VSCREEN_SHOT_KEEP (default 40) files, and none after the
-# turn ends (done / release). They used to pile up without limit in the agent's cache.
-case "$1" in
-  done|release) rm -f "$SHOT_DIR"/vscreen_*.jpg 2>/dev/null ;;
-  *) keep=${VSCREEN_SHOT_KEEP:-40}
-     # shellcheck disable=SC2012
-     ls -1t "$SHOT_DIR"/vscreen_*.jpg 2>/dev/null | tail -n +"$((keep + 1))" | while IFS= read -r f; do rm -f "$f"; done ;;
-esac
 cat "$tmp/b"
 exit "${exitc:-0}"

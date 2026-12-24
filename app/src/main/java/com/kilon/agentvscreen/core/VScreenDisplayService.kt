@@ -1,5 +1,6 @@
 package com.kilon.agentvscreen.core
 
+import com.kilon.agentvscreen.S
 import com.kilon.agentvscreen.tr
 
 import android.content.AttributionSource
@@ -39,7 +40,8 @@ import android.view.Surface
  *   RELEASE  in: displayId                                 out: status
  *   PING     out: status, uid
  *   INJECT_KEY   in: displayId, keyCode, longPress(0/1)            out: status, injected(0/1)
- *   INJECT_DRAG  in: displayId, x1, y1, x2, y2, durationMs, holdMs  out: status, injected(0/1)
+ *   INJECT_DRAG  in: displayId, x1, y1, x2, y2, durationMs, holdMs  out: status, injected(0/1), [dropped(0/1)]
+ *                (2.0.2-beta3: dropped = the system answered the final event with "not delivered"; older services omit it)
  *                (x1,y1)==(x2,y2) is a tap / long press of holdMs)
  *   REMOVE_TASK  in: taskId, expectedDisplayId                    out: status, removed(0/1)
  *                (v27: refused unless the system says the task is on expectedDisplayId)
@@ -73,6 +75,7 @@ import android.view.Surface
  * Kept by proguard (class is instantiated by name in another process).
  */
 class VScreenDisplayService : Binder {
+    private val constructedAt = SystemClock.elapsedRealtime()
     private val base: Context?
     private val displays = HashMap<Int, VirtualDisplay>()
     private val meta = HashMap<Int, IntArray>()
@@ -93,14 +96,14 @@ class VScreenDisplayService : Binder {
         synchronized(injectable) { injectable.remove(id) }
         displays.remove(id)?.release()
     }
-    @Volatile private var reaperStarted = false
+    @Volatile private var reaperHandle: LoopWatchdog.Handle? = null
 
     private fun startReaper() {
-        if (reaperStarted) return
-        reaperStarted = true
-        Thread {
-            while (true) {
+        if (reaperHandle?.alive == true) return
+        reaperHandle = LoopWatchdog.process.startLoop("vscreen-reaper", critical = true) { ctx ->
+            while (ctx.active) {
                 Thread.sleep(60_000)
+                ctx.beat()
                 val now = SystemClock.elapsedRealtime()
                 val stale = synchronized(displays) { touched.filter { now - it.value > ORPHAN_MS }.keys.toList() }
                 for (id in stale) {
@@ -108,14 +111,110 @@ class VScreenDisplayService : Binder {
                 }
                 if (stale.isNotEmpty()) sound.check()
             }
-        }.apply { isDaemon = true; name = "vscreen-reaper" }.start()
+        }
     }
 
-    constructor() : super() { base = null; guardThreads() }
-    constructor(context: Context) : super() { base = context; guardThreads() }
+    constructor() : super() { base = null; initialized() }
+    constructor(context: Context) : super() { base = context; initialized() }
+
+    private fun initialized() {
+        guardThreads()
+        System.err.println("vscreen-service: constructed in ${SystemClock.elapsedRealtime() - constructedAt}ms")
+        gate.startCleanup()
+    }
+
+    /** Target Android user id this service belongs to (set by RootMain when started for a specific user). */
+    @Volatile internal var targetUserId: Int = 0
+    /** APK sourceDir hint (set by RootMain) used to verify app_process CLASSPATH in EXEC. */
+    @Volatile internal var ownSourceDirHint: String? = null
+    /** Test seams for caller UID and own app UID resolution. */
+    @Volatile internal var callingUidFn: () -> Int = { Binder.getCallingUid() }
+    @Volatile internal var ownAppUidFn: (() -> Int?)? = null
+    @Volatile private var cachedAppUid: Int = -1
+    @Volatile private var cachedSourceDir: String? = null
 
     /** 1.4.2: in the Shizuku process too, a helper thread's exception must not take the screens down with it. */
-    private fun guardThreads() = ThreadGuard.install({ System.err.println("vscreen-service: $it") })
+    private fun guardThreads() {
+        ThreadGuard.install({ System.err.println("vscreen-service: $it") })
+        LoopWatchdog.process.attachLogger { name, msg, err ->
+            val tail = err?.let { " (${it.javaClass.simpleName}: ${it.message?.take(160)})" } ?: ""
+            System.err.println("vscreen-watchdog[$name]: $msg$tail")
+        }
+    }
+
+    private fun resolveOwnAppUid(): Int? {
+        ownAppUidFn?.let { return it() }
+        val pkg = com.kilon.agentvscreen.BuildConfig.APPLICATION_ID
+        val user = targetUserId.coerceAtLeast(0)
+        if (user == 0) {
+            runCatching { base?.packageManager?.getPackageUid(pkg, 0) }.getOrNull()?.takeIf { it >= 0 }?.let { return it }
+        }
+        runCatching {
+            val sm = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
+                .invoke(null, "package") as? android.os.IBinder ?: return@runCatching null
+            val ipm = Class.forName("android.content.pm.IPackageManager\$Stub")
+                .getMethod("asInterface", android.os.IBinder::class.java).invoke(null, sm) ?: return@runCatching null
+            val mLong = runCatching {
+                ipm.javaClass.getMethod("getPackageUid", String::class.java, Long::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            }.getOrNull()
+            val uid = if (mLong != null) {
+                (mLong.invoke(ipm, pkg, 0L, user) as? Number)?.toInt()
+            } else {
+                val mInt = ipm.javaClass.getMethod("getPackageUid", String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                (mInt.invoke(ipm, pkg, 0, user) as? Number)?.toInt()
+            }
+            uid?.takeIf { it >= 0 }
+        }.getOrNull()?.let { return it }
+        val cmdQueries = buildList {
+            add(arrayOf("cmd", "package", "list", "packages", "--user", user.toString(), "-U", pkg))
+            if (user == 0) add(arrayOf("cmd", "package", "list", "packages", "-U", pkg))
+        }
+        for (argv in cmdQueries) {
+            val out = runCatching { runDirectProcess(argv, 3_000L) }.getOrNull() ?: continue
+            val uid = PlayAudio.parsePackages(out).firstOrNull { it.first == pkg }?.second
+            if (uid != null && uid >= 0) return uid
+        }
+        return null
+    }
+
+    private fun resolveOwnSourceDir(): String? {
+        ownSourceDirHint?.takeIf { it.isNotBlank() }?.let { return it }
+        cachedSourceDir?.let { return it }
+        val pkg = com.kilon.agentvscreen.BuildConfig.APPLICATION_ID
+        val fromPm = runCatching { base?.packageManager?.getApplicationInfo(pkg, 0)?.sourceDir }.getOrNull()?.takeIf { it.isNotBlank() }
+        if (fromPm != null) { cachedSourceDir = fromPm; return fromPm }
+        val fromCmd = runCatching {
+            runDirectProcess(arrayOf("cmd", "package", "path", pkg), 3_000L).lineSequence()
+                .map { it.trim() }.firstOrNull { it.startsWith("package:") }?.removePrefix("package:")?.trim()
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+        if (fromCmd != null) cachedSourceDir = fromCmd
+        return fromCmd
+    }
+
+    private fun checkOwnAppUid(caller: Int): Boolean {
+        val cached = cachedAppUid
+        if (cached >= 0 && caller == cached) return true
+        val fresh = resolveOwnAppUid()
+        if (fresh != null && fresh >= 0) cachedAppUid = fresh
+        return fresh != null && fresh >= 0 && caller == fresh
+    }
+
+    private fun isDestroyAuthorized(caller: Int): Boolean {
+        if (caller == android.os.Process.myUid() || caller == 2000 || caller == 0) return true
+        return checkOwnAppUid(caller)
+    }
+
+    private fun runDirectProcess(cmd: Array<String>, timeoutMs: Long = 4_000L): String {
+        val p = ProcessBuilder(*cmd).redirectErrorStream(true).start()
+        val out = StringBuilder()
+        val reader = Thread { runCatching { p.inputStream.bufferedReader().use { out.append(it.readText()) } } }.apply { isDaemon = true; start() }
+        if (!p.waitFor(timeoutMs.coerceAtLeast(1L), java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            p.destroyForcibly()
+            error("timeout: ${cmd.joinToString(" ")}")
+        }
+        reader.join(1_000)
+        return synchronized(out) { out.toString() }
+    }
 
     /**
      * 1.4.0-beta11: the sound of apps on the background screen is owned HERE, not by the app (rainbow 2026-11-17: after
@@ -131,16 +230,32 @@ class VScreenDisplayService : Binder {
     private val sound = Sound()
     /** 2.0.0-beta2: byte-level TCP forwarder holding the public loopback port (survives app freeze/kill). */
     private val gate = Gate(this)
+    private val gateTunnels by lazy {
+        GateTunnels(
+            ownPkg = com.kilon.agentvscreen.BuildConfig.APPLICATION_ID,
+            versionCode = com.kilon.agentvscreen.BuildConfig.VERSION_CODE,
+        )
+    }
 
     private inner class Sound {
         private val muted = LinkedHashMap<String, String>()
-        @Volatile private var watching = false
+        @Volatile private var watchHandle: LoopWatchdog.Handle? = null
         private var checks = 0
 
         init {
             // Whatever a killed service left silent: no screen exists in a fresh process, so all of it goes back.
-            runCatching { java.io.File(FILE).takeIf { it.isFile }?.readText() }.getOrNull()?.let { t ->
-                runCatching { org.json.JSONObject(t).let { o -> o.keys().forEach { k -> muted[k] = o.optString(k, "default") } } }
+            // Reject symlinks and filter keys strictly by PackageNames so /data/local/tmp cannot inject arguments.
+            runCatching {
+                val f = java.io.File(FILE)
+                if (f.isFile && !isSymlink(f)) f.readText() else null
+            }.getOrNull()?.let { t ->
+                runCatching {
+                    org.json.JSONObject(t).let { o ->
+                        o.keys().forEach { k ->
+                            if (PackageNames.isValid(k)) muted[k] = o.optString(k, "default")
+                        }
+                    }
+                }
             }
             if (muted.isNotEmpty()) Thread { giveAll(); if (list().isNotEmpty()) watch() }.apply { isDaemon = true; name = "vscreen-sound-leftover" }.start()
         }
@@ -148,6 +263,7 @@ class VScreenDisplayService : Binder {
         private fun save() {
             runCatching {
                 val f = java.io.File(FILE)
+                if (isSymlink(f)) { f.delete(); return }
                 if (muted.isEmpty()) f.delete()
                 else {
                     f.writeText(org.json.JSONObject().apply { muted.forEach { (k, v) -> put(k, v) } }.toString())
@@ -167,16 +283,16 @@ class VScreenDisplayService : Binder {
          * only when the uid is the app's alone, never a shared one), read back, and given back together as allow.
          */
         fun mute(pkg: String): Int = synchronized(muted) {
-            if (pkg.isBlank()) return 0
+            if (!PackageNames.isValid(pkg)) return 0
             if (pkg in muted) return 2
             val now = runCatching { PlayAudio.parse(sh("cmd", "appops", "get", pkg, "PLAY_AUDIO")) }.getOrNull() ?: return 0
             if (PlayAudio.silent(now)) return 0
             val uid = uidOf(pkg)?.takeIf { u -> u >= 10_000 && runCatching { sh("cmd", "package", "list", "packages", "--uid", "$u").lines().count { it.startsWith("package:") } == 1 }.getOrDefault(false) }
-            val out = runCatching { sh("sh", "-c", PlayAudio.silence(0, pkg, uid)) }.getOrDefault("")
-            val after = PlayAudio.parseScan(out).firstOrNull()?.modes
+            runCatching { PlayAudio.silenceArgvs(0, pkg, uid).forEach { argv -> sh(*argv.toTypedArray()) } }
+            val after = runCatching { PlayAudio.parse(sh(*PlayAudio.readArgv(0, pkg).toTypedArray())) }.getOrNull()
             if (after == null || after.pkg != "ignore" || (uid != null && after.uid != null && after.uid != "ignore")) {
                 // Refused or not taken: put back what we may have set, keep nothing.
-                runCatching { sh("sh", "-c", PlayAudio.giveBack(0, pkg, uid)) }
+                runCatching { PlayAudio.giveBackArgvs(0, pkg, uid).forEach { argv -> sh(*argv.toTypedArray()) } }
                 return 0
             }
             muted[pkg] = now.pkg ?: "default"; save(); watch()
@@ -185,6 +301,7 @@ class VScreenDisplayService : Binder {
         }
 
         private fun uidOf(pkg: String): Int? = runCatching {
+            if (!PackageNames.isValid(pkg)) return null
             sh("cmd", "package", "list", "packages", "-U", pkg).lines().firstOrNull { it.trim().startsWith("package:$pkg ") || it.trim() == "package:$pkg" }
                 ?.let { Regex("uid:(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }
         }.getOrNull()
@@ -194,12 +311,13 @@ class VScreenDisplayService : Binder {
          * treat an explicit `default` as muted, so `default` is never written; nothing but an app that played before
          * is muted, so `allow` is what it had in effect.
          */
-        fun give(pkg: String) = synchronized(muted) {
-            if (pkg !in muted) return
+        fun give(pkg: String): Unit = synchronized(muted) {
+            if (!PackageNames.isValid(pkg) || pkg !in muted) return
             val ok = runCatching {
                 val uid = uidOf(pkg)
-                val out = sh("sh", "-c", PlayAudio.giveBack(0, pkg, uid))
-                PlayAudio.parseScan(out).firstOrNull()?.let { !PlayAudio.silent(it.modes) } ?: false
+                PlayAudio.giveBackArgvs(0, pkg, uid).forEach { argv -> sh(*argv.toTypedArray()) }
+                val after = PlayAudio.parse(sh(*PlayAudio.readArgv(0, pkg).toTypedArray()))
+                !PlayAudio.silent(after)
             }.getOrDefault(false)
             if (ok || !installed(pkg)) muted.remove(pkg)
             save()
@@ -209,8 +327,38 @@ class VScreenDisplayService : Binder {
 
         fun list(): List<String> = synchronized(muted) { muted.keys.toList() }
 
+        /**
+         * Shell-free full PLAY_AUDIO scan across all visible users/packages, outputting [PlayAudio.parseScan] format.
+         * 2.0.1-beta1 (test: `sound list` and `fix` took about 55 s and clients timed out): one `cmd appops get` per
+         * package, a few hundred processes, ran one after another. They are independent reads, so they run
+         * [SCAN_WORKERS] at a time, in the same order in the output.
+         */
+        fun scanAll(): String {
+            val users = PlayAudio.parseUsers(runCatching { sh("pm", "list", "users") }.getOrDefault(""))
+            val jobs = ArrayList<Triple<Int, String, Int?>>()
+            for (u in users) {
+                val uStr = u.toString()
+                val rawPkgs = runCatching { sh("pm", "list", "packages", "-U", "--user", uStr) }
+                    .getOrNull()?.takeIf { it.contains("package:") }
+                    ?: runCatching { sh("pm", "list", "packages", "--user", uStr) }.getOrDefault("")
+                for ((pkg, uid) in PlayAudio.parsePackages(rawPkgs)) jobs += Triple(u, pkg, uid)
+            }
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(SCAN_WORKERS)
+            val outs = try {
+                jobs.map { (u, pkg, _) -> pool.submit<String> { runCatching { sh(*PlayAudio.readArgv(u, pkg).toTypedArray()) }.getOrDefault("") } }
+                    .map { f -> runCatching { f.get(10, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault("") }
+            } finally { pool.shutdownNow() }
+            val sb = StringBuilder()
+            jobs.forEachIndexed { i, (u, pkg, uid) ->
+                sb.append("@@ ").append(u).append(' ').append(pkg)
+                if (uid != null) sb.append(' ').append(uid)
+                sb.append('\n').append(outs[i]).append('\n')
+            }
+            return sb.toString()
+        }
+
         /** Give back every app that is no longer on one of our screens, or is in front on the main screen. */
-        fun check() = synchronized(muted) {
+        fun check(): Unit = synchronized(muted) {
             if (muted.isEmpty()) return
             if (++checks % 4 == 0 && !installed(com.kilon.agentvscreen.BuildConfig.APPLICATION_ID)) { giveAll(); return }
             val ours = synchronized(displays) { displays.keys.toSet() }
@@ -222,40 +370,122 @@ class VScreenDisplayService : Binder {
         }
 
         private fun watch() {
-            if (watching) return
-            watching = true
-            Thread {
-                while (true) {
-                    runCatching { Thread.sleep(3_000) }
-                    runCatching { check() }
+            if (watchHandle?.alive == true) return
+            watchHandle = LoopWatchdog.process.startLoop("vscreen-sound", critical = true) { ctx ->
+                while (ctx.active) {
+                    Thread.sleep(3_000)
+                    ctx.beat()
+                    check()
                 }
-            }.apply { isDaemon = true; name = "vscreen-sound" }.start()
+            }
+        }
+
+        fun stopWatch() {
+            watchHandle?.stop()
+            watchHandle = null
         }
 
         private fun installed(pkg: String): Boolean =
-            runCatching { sh("cmd", "package", "path", pkg).contains("package:") }.getOrDefault(true)
+            PackageNames.isValid(pkg) && runCatching { sh("cmd", "package", "path", pkg).contains("package:") }.getOrDefault(true)
 
-        private fun sh(vararg cmd: String): String {
-            val p = ProcessBuilder(*cmd).redirectErrorStream(true).start()
-            val out = StringBuilder()
-            val reader = Thread { runCatching { p.inputStream.bufferedReader().use { out.append(it.readText()) } } }.apply { isDaemon = true; start() }
-            if (!p.waitFor(4, java.util.concurrent.TimeUnit.SECONDS)) { p.destroyForcibly(); error("timeout: ${cmd.joinToString(" ")}") }
-            reader.join(1_000)
-            return synchronized(out) { out.toString() }
+        private fun sh(vararg cmd: String): String = runDirectProcess(arrayOf(*cmd), 4_000L)
+    }
+
+    /** End this helper process: screens released, every app's sound and every held app given back. */
+    private fun endService(): Nothing {
+        ownerHandle?.stop(); ownerHandle = null
+        reaperHandle?.stop(); reaperHandle = null
+        fingerHandle?.stop(); fingerHandle = null
+        sound.stopWatch()
+        runCatching { gateTunnels.stopAll() }
+        runCatching { gate.stop() }
+        synchronized(displays) { displays.values.forEach { runCatching { it.release() } }; displays.clear() }
+        sound.giveAll() // no app is left silent
+        ownedUser.takeIf { it >= 0 }?.let { u -> runCatching { owner.drop(u) } }
+        System.exit(0)
+        throw IllegalStateException("exit returned")
+    }
+
+    /**
+     * 2.0.4 (rainbow: on demand, keep the helper guarding the port): the app's on-demand service went to sleep. Before,
+     * this process ended too ([endService]) and its Gate with it, so while the app slept only the CLI's wake broadcast
+     * could bring it back; any other local client met a refused connection. Now only what costs something goes: the
+     * screens (parking included), apps held frozen, muted sound. The Gate keeps the port and wakes the app on the next
+     * request. Off, uninstall, update and a newer helper still end the process.
+     */
+    private fun sleepKeepingGate(): Int {
+        val n = synchronized(displays) { displays.keys.toList().also { ids -> ids.forEach { runCatching { releaseLocked(it) } } }.size }
+        runCatching { gate.unhold() }
+        sound.giveAll()
+        return n
+    }
+
+    // 2.0.4 (issue #124): one helper per Android user, see [HelperOwner].
+    private val owner by lazy { HelperOwner() }
+    @Volatile private var ownedUser = -1
+    @Volatile private var ownerHandle: LoopWatchdog.Handle? = null
+    /** False in unit tests and anything else that is not a real helper process: no record, no watch, no exit. */
+    private val isHelperProcess: Boolean by lazy { HelperOwner.isHelper(HelperOwner.cmdline(android.os.Process.myPid())) }
+
+    /**
+     * Before the Gate binds [port] for [user]: claim the user, and if an older helper of this app still listens on the
+     * port, let it go first (a replaced one ends itself; one left by a build without the record is ended), waiting at
+     * most [HANDOVER_MS]. A helper of another user keeps its port; the Gate then moves on as before.
+     */
+    private fun takeOverPort(user: Int, port: Int) {
+        if (!isHelperProcess) return
+        // Who holds the port is judged before claiming: the claim overwrites the replaced helper's record.
+        val holder = if (gate.boundPort == port) null else HelperOwner.helperOnPort(port)
+        val verdict = holder?.let { owner.verdict(it, user) }
+        if (owner.claim(user)) ownedUser = user
+        startOwnerWatch()
+        if (holder == null) return
+        when (verdict) {
+            null, HelperOwner.Verdict.MINE, HelperOwner.Verdict.OTHER_USER -> return
+            HelperOwner.Verdict.WAIT_REPLACED -> System.err.println("vscreen-service: port $port held by replaced helper $holder, waiting")
+            HelperOwner.Verdict.END_LEFTOVER -> {
+                System.err.println("vscreen-service: port $port held by leftover helper $holder, ending it")
+                runCatching { android.os.Process.killProcess(holder) }
+            }
+        }
+        val until = SystemClock.elapsedRealtime() + HANDOVER_MS
+        while (SystemClock.elapsedRealtime() < until && HelperOwner.helperOnPort(port) == holder) Thread.sleep(200)
+    }
+
+    private fun startOwnerWatch() {
+        if (ownerHandle?.alive == true) return
+        ownerHandle = LoopWatchdog.process.startLoop("vscreen-owner", critical = false) { ctx ->
+            while (ctx.active) {
+                Thread.sleep(OWNER_CHECK_MS)
+                ctx.beat()
+                val u = ownedUser
+                val replaced = try { u >= 0 && owner.replaced(u) } catch (t: Throwable) { false }
+                if (replaced) {
+                    System.err.println("vscreen-service: a newer helper took over user $u, ending")
+                    endService()
+                }
+            }
         }
     }
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
         if (code == DESTROY_CODE) {
-            runCatching { gate.stop() }
-            synchronized(displays) { displays.values.forEach { runCatching { it.release() } }; displays.clear() }
-            sound.giveAll() // uninstall, update, Shizuku stopping the service: no app is left silent
-            System.exit(0)
+            val caller = callingUidFn()
+            if (!isDestroyAuthorized(caller)) {
+                System.err.println("vscreen-service: DESTROY refused for unauthorized uid=$caller")
+                throw SecurityException("unauthorized uid=$caller")
+            }
+            endService() // uninstall, update, Shizuku stopping the service
             return true
         }
         // Every call code up to LAST_CALL: a range that stopped short of a newer code made the service refuse it (FENCE did).
         if (code !in CREATE..LAST_CALL) return super.onTransact(code, data, reply, flags)
         data.enforceInterface(DESCRIPTOR)
+        val caller = callingUidFn()
+        if (!checkOwnAppUid(caller)) {
+            System.err.println("vscreen-service: tx=$code refused for unauthorized uid=$caller")
+            throw SecurityException("unauthorized uid=$caller")
+        }
         val out = reply ?: return true
         try {
             when (code) {
@@ -300,9 +530,10 @@ class VScreenDisplayService : Binder {
                 }
                 SOUND -> {
                     when (data.readInt()) {
-                        0 -> { val p = data.readString().orEmpty(); out.writeInt(0); out.writeInt(sound.mute(p)) }
+                        0 -> { val p = data.readString().orEmpty(); val rc = sound.mute(p); out.writeInt(0); out.writeInt(rc) }
                         1 -> { sound.give(data.readString().orEmpty()); out.writeInt(0) }
                         3 -> { sound.giveAll(); out.writeInt(0) }
+                        4 -> { val scan = sound.scanAll(); out.writeInt(0); out.writeString(scan) }
                         else -> { val l = sound.list(); out.writeInt(0); out.writeInt(l.size); l.forEach { out.writeString(it) } }
                     }
                 }
@@ -316,7 +547,8 @@ class VScreenDisplayService : Binder {
                     val timeoutMs = data.readLong()
                     val o = android.os.ParcelFileDescriptor.CREATOR.createFromParcel(data)
                     val e = android.os.ParcelFileDescriptor.CREATOR.createFromParcel(data)
-                    out.writeInt(0); out.writeInt(exec(argv, env, cwd, timeoutMs, o, e))
+                    val rc = exec(argv, env, cwd, timeoutMs, o, e)
+                    out.writeInt(0); out.writeInt(rc)
                 }
                 INJECT_KEY -> {
                     val id = data.readInt(); val key = data.readInt(); val longPress = data.readInt() != 0
@@ -339,7 +571,8 @@ class VScreenDisplayService : Binder {
                     val x1 = data.readInt(); val y1 = data.readInt(); val x2 = data.readInt(); val y2 = data.readInt()
                     val dur = data.readInt(); val hold = data.readInt()
                     val epoch = epochOf(data)
-                    out.writeInt(0); out.writeInt(if (injectDrag(id, x1, y1, x2, y2, dur, hold, epoch)) 1 else 0)
+                    val r = injectDrag(id, x1, y1, x2, y2, dur, hold, epoch)
+                    out.writeInt(0); out.writeInt(if (r.ok) 1 else 0); out.writeInt(if (r.dropped) 1 else 0)
                 }
                 FENCE -> {
                     // 1.4.2-beta6 (protocol 15): a change of control. Returns once the agent's input in flight has ended.
@@ -412,16 +645,17 @@ class VScreenDisplayService : Binder {
                 LIST_TASKS -> {
                     val id = data.readInt()
                     val all = rootTasks()
-                    if (all.isNotEmpty() && all.all { it.displayId < 0 }) error(tr("系统任务列表里没有 displayId", "The system task list has no displayId"))
+                    if (all.isNotEmpty() && all.all { it.displayId < 0 }) error(tr(S.vscreen_display_service_the_system_task_list_has))
                     val roots = all.filter { it.displayId == id }
                     val rows = roots.flatMap { r ->
                         // AOSP reports leaf IDs bottom first within each root. Report only the top leaf visible.
-                        r.children.asReversed().mapIndexed { i, c -> listOf(c.first, c.second, if (i == 0 && r.visible) 1 else 0, r.type, if (i == 0) r.top else null) }
+                        r.children.asReversed().mapIndexed { i, c -> listOf(c.first, c.second, if (i == 0 && r.visible) 1 else 0, r.type, if (i == 0) r.top else null, r.mode) }
                     }
                     out.writeInt(0); out.writeInt(rows.size)
                     rows.forEach { row ->
                         out.writeInt(row[0] as Int); out.writeString(row[1] as String?); out.writeInt(row[2] as Int)
                         out.writeInt(row[3] as Int); out.writeString(row[4] as String?)
+                        out.writeInt(row[5] as Int) // protocol 20: the root's window mode
                     }
                 }
                 FOCUSED -> {
@@ -474,7 +708,7 @@ class VScreenDisplayService : Binder {
                 }
                 APS -> {
                     val op = data.readInt()
-                    val pkg = data.readString() ?: throw IllegalArgumentException(tr("缺少包名", "Missing package name"))
+                    val pkg = data.readString() ?: throw IllegalArgumentException(tr(S.vscreen_display_service_missing_package_name))
                     when (op) {
                         0 -> {
                             val s = runCatching { aps() }
@@ -504,9 +738,9 @@ class VScreenDisplayService : Binder {
                             fun hasNow() = runCatching { apsCall("getPackageApsInfo", pkg) != null }.getOrDefault(false)
                             when {
                                 entry != null -> steps += "setPackageApsInfo=" + runCatching { apsCall("setPackageApsInfo", pkg, entry) }.fold({ "$it" }, { it.javaClass.simpleName })
-                                had -> steps += tr("原配置无法还原（快照不可读），未动它", "The original cannot be restored (snapshot unreadable); left alone")
+                                had -> steps += tr(S.vscreen_display_service_the_original_cannot_be_restored)
                                 hasNow() -> steps += "deletePackageApsInfo=" + runCatching { apsCall("deletePackageApsInfo", pkg) }.fold({ "$it" }, { it.javaClass.simpleName })
-                                else -> steps += tr("无单独配置，无需删除", "No separate setting, nothing to delete")
+                                else -> steps += tr(S.vscreen_display_service_no_separate_setting_nothing_to)
                             }
                             var rb = apsResolution(pkg)
                             // Last resort only when it cannot create an entry that was not there before.
@@ -527,34 +761,167 @@ class VScreenDisplayService : Binder {
                             val pkg = data.readString().orEmpty()
                             val processName = data.readString().orEmpty()
                             val sdk = data.readInt()
+                            val ownPkg = com.kilon.agentvscreen.BuildConfig.APPLICATION_ID
+                            if (pkg != ownPkg || processName != ownPkg) {
+                                System.err.println("vscreen-service: GATE start refused for pkg=$pkg proc=$processName")
+                                throw SecurityException("GATE start restricted to own package")
+                            }
+                            runCatching { takeOverPort(caller / 100_000, wantPort) }
+                                .onFailure { System.err.println("vscreen-service: port takeover: ${it.javaClass.simpleName}: ${it.message}") }
+                            val bound = gate.start(wantPort, internalPort, pkg, processName, sdk)
                             out.writeInt(0)
-                            out.writeInt(gate.start(wantPort, internalPort, pkg, processName, sdk))
+                            out.writeInt(bound)
                         }
                         1 -> {
                             gate.beat()
                             out.writeInt(0)
                         }
                         2 -> {
+                            runCatching { gateTunnels.stopAll() }
                             gate.stop()
                             out.writeInt(0)
                         }
                         3 -> {
+                            val json = gate.statusJson().put("tunnels", gateTunnels.summaryJson()).toString()
                             out.writeInt(0)
-                            out.writeString(gate.statusJson().toString())
+                            out.writeString(json)
                         }
                         4 -> {
                             val n = data.readInt().coerceIn(0, Gate.HOLD_MAX_PROCS)
                             val procs = List(n) { data.readString().orEmpty() }
                             val maxMs = data.readLong()
+                            val frozen = gate.hold(procs, maxMs)
                             out.writeInt(0)
-                            out.writeInt(gate.hold(procs, maxMs))
+                            out.writeInt(frozen)
                         }
                         5 -> {
+                            val thawed = gate.unhold()
                             out.writeInt(0)
-                            out.writeInt(gate.unhold())
+                            out.writeInt(thawed)
+                        }
+                        6 -> {
+                            val enabled = data.readInt() != 0
+                            val secret = data.readString().orEmpty()
+                            val addr = gate.setTailnet(enabled, secret)
+                            out.writeInt(0)
+                            out.writeString(addr.orEmpty())
+                        }
+                        7 -> {
+                            val wantPort = data.readInt()
+                            val internalPort = data.readInt()
+                            val pkg = data.readString().orEmpty()
+                            val processName = data.readString().orEmpty()
+                            val sdk = data.readInt()
+                            val tailEnabled = data.readInt() != 0
+                            val tailSecret = data.readString().orEmpty()
+                            val ownPkg = com.kilon.agentvscreen.BuildConfig.APPLICATION_ID
+                            if (pkg != ownPkg || processName != ownPkg) {
+                                System.err.println("vscreen-service: GATE configure refused for pkg=$pkg proc=$processName")
+                                throw SecurityException("GATE start restricted to own package")
+                            }
+                            runCatching { takeOverPort(caller / 100_000, wantPort) }
+                                .onFailure { System.err.println("vscreen-service: port takeover: ${it.javaClass.simpleName}: ${it.message}") }
+                            val (bound, tailAddr) = gate.configure(wantPort, internalPort, pkg, processName, sdk, tailEnabled, tailSecret)
+                            out.writeInt(0)
+                            out.writeInt(bound)
+                            out.writeString(tailAddr.orEmpty())
+                        }
+                        8 -> {
+                            val listenPort = data.readInt()
+                            val internalPort = data.readInt()
+                            val bound = gate.configurePublic(listenPort, internalPort)
+                            out.writeInt(0)
+                            out.writeInt(bound)
+                        }
+                        9 -> {
+                            gate.stopPublic()
+                            out.writeInt(0)
+                        }
+                        10 -> {
+                            val slot = data.readString().orEmpty()
+                            val binPath = data.readString().orEmpty()
+                            val appFilesDir = data.readString().orEmpty()
+                            val stateKey = data.readString().orEmpty()
+                            val argsJson = data.readString().orEmpty()
+                            val envJson = data.readString().orEmpty()
+                            val metricsPort = data.readInt()
+                            val (ok, err) = gateTunnels.start(slot, binPath, appFilesDir, stateKey, argsJson, envJson, metricsPort, caller / 100_000)
+                            out.writeInt(0)
+                            out.writeInt(if (ok) 1 else 0)
+                            out.writeString(err.orEmpty())
+                        }
+                        11 -> {
+                            val slot = data.readString().orEmpty()
+                            val cmd = data.readString().orEmpty()
+                            val ok = gateTunnels.command(slot, cmd)
+                            out.writeInt(0)
+                            out.writeInt(if (ok) 1 else 0)
+                        }
+                        12 -> {
+                            val slot = data.readString().orEmpty()
+                            out.writeInt(0)
+                            out.writeString(gateTunnels.statusJson(slot).toString())
+                        }
+                        13 -> {
+                            val action = data.readInt()
+                            val appFilesDir = data.readString().orEmpty()
+                            val stateKey = data.readString().orEmpty()
+                            val payload = data.readString().orEmpty()
+                            val uid = caller / 100_000
+                            when (action) {
+                                0 -> {
+                                    val ok = gateTunnels.pushState(appFilesDir, stateKey, payload, uid)
+                                    out.writeInt(0); out.writeInt(if (ok) 1 else 0)
+                                }
+                                1 -> {
+                                    val pulled = gateTunnels.pullState(appFilesDir, stateKey, uid)
+                                    out.writeInt(0); out.writeString(pulled)
+                                }
+                                2 -> {
+                                    val ok = gateTunnels.wipeState(appFilesDir, stateKey, uid)
+                                    out.writeInt(0); out.writeInt(if (ok) 1 else 0)
+                                }
+                                else -> throw IllegalArgumentException("unknown tunnel state action $action")
+                            }
                         }
                         else -> throw IllegalArgumentException("unknown gate op $op")
                     }
+                }
+                HIDE_IME -> {
+                    val id = data.readInt()
+                    val ok = if (mayInject(id)) hideIme(id) else false
+                    out.writeInt(0); out.writeInt(if (ok) 1 else 0)
+                }
+                RESTORE_MAIN_FOCUS -> {
+                    val fromDisplay = data.readInt()
+                    val mainTaskId = data.readInt()
+                    val ok = restoreMainFocus(fromDisplay, mainTaskId)
+                    out.writeInt(0); out.writeInt(if (ok) 1 else 0)
+                }
+                IS_DISPLAY_INTERACTIVE -> {
+                    val id = data.readInt()
+                    val res = isDisplayInteractive(id)
+                    out.writeInt(0); out.writeInt(res)
+                }
+                WAKE_DISPLAY -> {
+                    val woke = wakeDisplay(data.readInt())
+                    out.writeInt(0); out.writeInt(if (woke) 1 else 0)
+                }
+                SLEEP -> { val n = sleepKeepingGate(); out.writeInt(0); out.writeInt(n) }
+                KEEP_DISPLAY_AWAKE -> {
+                    val kept = keepDisplayAwake(data.readInt())
+                    out.writeInt(0); out.writeInt(if (kept) 1 else 0)
+                }
+                NORMALIZE_WINDOWS -> {
+                    val id = data.readInt()
+                    val (done, failed) = normalizeWindows(id)
+                    out.writeInt(0); out.writeInt(done.size); done.forEach(out::writeString)
+                    out.writeInt(failed.size); failed.forEach { (t, c, why) -> out.writeInt(t); out.writeString(c); out.writeString(why) }
+                }
+                CLIP -> when (data.readInt()) {
+                    0 -> { val text = data.readString().orEmpty(); val label = data.readString() ?: "agent-vscreen"
+                        val prev = shellClip.put(text, label); out.writeInt(0); out.writeInt(if (prev) 1 else 0) }
+                    else -> { val how = shellClip.restore(); out.writeInt(0); out.writeString(how) }
                 }
             }
         } catch (t: Throwable) {
@@ -568,6 +935,209 @@ class VScreenDisplayService : Binder {
     /** 2.0.0: the flag sets [create] tried before [lastFlags] and why each was refused (one per line). */
     @Volatile private var lastRejected = ""
 
+    private val shellClip = ShellClip { targetUserId.coerceAtLeast(0) }
+
+    /**
+     * 2.0.2-beta2: IClipboard as the shell user. The hidden interface changed its arguments over the versions
+     * (callingPackage, [attributionTag], userId, [deviceId]), so every argument is filled by its type, the way the
+     * shell's own tools do. Only one paste is in flight at a time (the screen queue), so one saved clip is enough.
+     */
+    internal class ShellClip(private val userId: () -> Int) {
+        private var saved: android.content.ClipData? = null
+        private var savedRead = false
+        private var ours: String? = null
+
+        private fun service(): Any {
+            val b = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
+                .invoke(null, "clipboard") as? android.os.IBinder ?: throw IllegalStateException("clipboard service not found")
+            return Class.forName("android.content.IClipboard\$Stub").getMethod("asInterface", android.os.IBinder::class.java)
+                .invoke(null, b) ?: throw IllegalStateException("clipboard interface unavailable")
+        }
+
+        /** Call [name] on IClipboard with [clip] where a ClipData goes, the calling package, the user and device 0. */
+        private fun call(name: String, clip: android.content.ClipData? = null): Any? {
+            val svc = service()
+            val methods = svc.javaClass.methods.filter { it.name == name }.sortedByDescending { it.parameterTypes.size }
+            if (methods.isEmpty()) throw IllegalStateException("IClipboard.$name not found")
+            var last: Throwable? = null
+            // The shell's package for the shell user; root's own name when this service runs as root.
+            for (pkg in listOf(SHELL_PKG, "root")) for (m in methods) {
+                var strings = 0; var ints = 0
+                val args = m.parameterTypes.map { t ->
+                    when (t) {
+                        android.content.ClipData::class.java -> clip
+                        String::class.java -> if (strings++ == 0) pkg else null
+                        Int::class.javaPrimitiveType -> if (ints++ == 0) userId() else 0
+                        Boolean::class.javaPrimitiveType -> false
+                        else -> null
+                    }
+                }.toTypedArray()
+                try { return m.invoke(svc, *args) } catch (t: Throwable) {
+                    last = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+                }
+            }
+            throw last ?: IllegalStateException("IClipboard.$name failed")
+        }
+
+        private fun text(c: android.content.ClipData?): String? =
+            c?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+
+        /** Save the user's clip (when it can be read), then put [text]. True when the user's clip could be read. */
+        @Synchronized fun put(text: String, label: String): Boolean {
+            val prev = runCatching { call("getPrimaryClip") as android.content.ClipData? }
+            // Our own text left by an earlier paste is not the user's clip.
+            if (ours == null || text(prev.getOrNull()) != ours) { saved = prev.getOrNull(); savedRead = prev.isSuccess }
+            val clip = android.content.ClipData.newPlainText(label, text).apply {
+                description.extras = android.os.PersistableBundle().apply {
+                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+                    // SystemUI hides its clipboard preview for a clip the shell marks so (ClipboardListener).
+                    putBoolean("com.android.systemui.SUPPRESS_CLIPBOARD_OVERLAY", true)
+                }
+            }
+            call("setPrimaryClip", clip)
+            ours = text
+            return savedRead
+        }
+
+        /** Put the user's clip back, or clear ours; leave it when the clip is no longer ours (the user copied since). */
+        @Synchronized fun restore(): String {
+            val mine = ours ?: return "kept"
+            val now = runCatching { text(call("getPrimaryClip") as android.content.ClipData?) }
+            if (now.isSuccess && now.getOrNull() != mine) { ours = null; saved = null; return "kept" }
+            val prev = saved
+            val how = if (savedRead && prev != null) { call("setPrimaryClip", prev); "restored" }
+                else { runCatching { call("clearPrimaryClip") }.getOrElse { call("setPrimaryClip", android.content.ClipData.newPlainText("", "")) }; "cleared" }
+            ours = null; saved = null; savedRead = false
+            return how
+        }
+    }
+
+    private fun hideIme(displayId: Int): Boolean {
+        if (Build.VERSION.SDK_INT < 31) throw IllegalStateException("needs Android 12+")
+        val sm = Class.forName("android.os.ServiceManager")
+        val binder = sm.getMethod("getService", String::class.java).invoke(null, "window")
+            ?: throw IllegalStateException("window service not found")
+        val wm = Class.forName("android.view.IWindowManager\$Stub")
+            .getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder)
+            ?: throw IllegalStateException("window interface unavailable")
+        wm.javaClass.getMethod("setDisplayImePolicy", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            .invoke(wm, displayId, DISPLAY_IME_POLICY_HIDE)
+        return true
+    }
+
+    /**
+     * Probe per-display interactive state in the privileged process via hidden PowerManager / IPowerManager APIs.
+     * Returns 1 (interactive), 0 (non-interactive), or -1 when unavailable on this Android build. Never throws.
+     */
+    private fun isDisplayInteractive(displayId: Int): Int {
+        if (displayId <= android.view.Display.DEFAULT_DISPLAY) return -1
+        runCatching {
+            val pm = (base ?: systemContext()).getSystemService(Context.POWER_SERVICE)
+            if (pm != null) {
+                val m = pm.javaClass.getMethod("isInteractive", Int::class.javaPrimitiveType)
+                val v = m.invoke(pm, displayId) as? Boolean
+                if (v != null) return if (v) 1 else 0
+            }
+        }
+        runCatching {
+            val sm = Class.forName("android.os.ServiceManager")
+            val binder = sm.getMethod("getService", String::class.java).invoke(null, "power") ?: return@runCatching
+            val ipm = Class.forName("android.os.IPowerManager\$Stub")
+                .getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder) ?: return@runCatching
+            for (name in listOf("isDisplayInteractive", "isInteractiveForDisplay")) {
+                val m = runCatching { ipm.javaClass.getMethod(name, Int::class.javaPrimitiveType) }.getOrNull() ?: continue
+                val v = m.invoke(ipm, displayId) as? Boolean
+                if (v != null) return if (v) 1 else 0
+            }
+        }
+        return -1
+    }
+
+    /** Run [block] under cleared calling identity only for a live display we own in a separate group. */
+    private fun withOwnedGroupDisplay(displayId: Int, block: () -> Boolean): Boolean = synchronized(displays) {
+        if (displayId <= android.view.Display.DEFAULT_DISPLAY || parking?.second == displayId) return@synchronized false
+        val display = displays[displayId]?.display?.takeIf { it.isValid } ?: return@synchronized false
+        val identity = Binder.clearCallingIdentity()
+        try {
+            val ownGroup = runCatching {
+                val ownGroupFlag = android.view.Display::class.java.getField("FLAG_OWN_DISPLAY_GROUP").getInt(null)
+                val type = Class.forName("android.view.DisplayInfo")
+                val info = type.getDeclaredConstructor().newInstance()
+                display.flags and ownGroupFlag != 0 &&
+                    android.view.Display::class.java.getMethod("getDisplayInfo", type).invoke(display, info) == true &&
+                    type.getField("displayGroupId").getInt(info) > 0
+            }.getOrDefault(false)
+            ownGroup && block()
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    /** Only wake a live display we own in a separate group. Hold the registry lock through the power call. */
+    private fun wakeDisplay(displayId: Int): Boolean = withOwnedGroupDisplay(displayId) { wakePowerGroup(displayId) }
+
+    /** Reset the inactivity timeout of a live display we own in a separate group without touching display 0. */
+    private fun keepDisplayAwake(displayId: Int): Boolean = withOwnedGroupDisplay(displayId) { pokePowerGroup(displayId) }
+
+    private fun pokePowerGroup(displayId: Int): Boolean {
+        val time = SystemClock.uptimeMillis()
+        val intType = Int::class.javaPrimitiveType!!
+        val longType = Long::class.javaPrimitiveType!!
+        return runCatching {
+            val binder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
+                .invoke(null, Context.POWER_SERVICE) ?: return@runCatching false
+            val power = Class.forName("android.os.IPowerManager\$Stub")
+                .getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder) ?: return@runCatching false
+            // Four-arg IPowerManager.userActivity always targets displayId; never invoke global 3-arg userActivity.
+            Class.forName("android.os.IPowerManager").getMethod("userActivity", intType, longType, intType, intType)
+                .invoke(power, displayId, time, USER_ACTIVITY_EVENT_OTHER, 0)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun wakePowerGroup(displayId: Int): Boolean {
+        val time = SystemClock.uptimeMillis()
+        val longType = Long::class.javaPrimitiveType!!
+        val intType = Int::class.javaPrimitiveType!!
+        val stringType = String::class.java
+        val details = "agentvscreen:wake-display"
+        val woke = runCatching {
+            val binder = Class.forName("android.os.ServiceManager").getMethod("getService", stringType)
+                .invoke(null, Context.POWER_SERVICE) ?: return@runCatching false
+            val power = Class.forName("android.os.IPowerManager\$Stub")
+                .getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder) ?: return@runCatching false
+            Class.forName("android.os.IPowerManager").getMethod("wakeUpWithDisplayId", longType, intType, stringType, stringType, intType)
+                .invoke(power, time, WAKE_REASON_APPLICATION, details, attributionPackageForUid(android.os.Process.myUid()), displayId) != false
+        }.getOrDefault(false)
+        if (woke) return true
+        return runCatching {
+            val pm = ShellContext(base ?: systemContext()).getSystemService(Context.POWER_SERVICE) ?: return@runCatching false
+            // The four-argument PowerManager wrapper always includes a display ID. Never invoke a global wake API.
+            android.os.PowerManager::class.java.getMethod("wakeUp", longType, intType, stringType, intType)
+                .invoke(pm, time, WAKE_REASON_APPLICATION, details, displayId) != false
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Restore focus back to [mainTaskId] on display 0 ONLY when one of OUR virtual displays ([fromDisplay]) currently
+     * holds focus AND [mainTaskId] is already the visible top app root task on display 0.
+     */
+    private fun restoreMainFocus(fromDisplay: Int, mainTaskId: Int): Boolean {
+        if (fromDisplay <= android.view.Display.DEFAULT_DISPLAY || mainTaskId < 0) return false
+        val ours = synchronized(displays) { displays.containsKey(fromDisplay) }
+        if (!ours) return false
+        return runCatching {
+            val cur = focusedRoot() ?: return@runCatching false
+            if (cur.first != fromDisplay) return@runCatching false
+            val topMain = rootTasks().firstOrNull { it.displayId == android.view.Display.DEFAULT_DISPLAY && it.visible && it.type == 1 }
+                ?: return@runCatching false
+            if (topMain.children.none { it.first == mainTaskId }) return@runCatching false
+            val a = atmService()
+            a.javaClass.getMethod("setFocusedTask", Int::class.javaPrimitiveType).invoke(a, mainTaskId)
+            true
+        }.getOrDefault(false)
+    }
+
     // ── Honor/Huawei APS (per-app render resolution) ─────────────────────
 
     private var apsSvc: Any? = null
@@ -576,9 +1146,9 @@ class VScreenDisplayService : Binder {
     private fun aps(): Any = synchronized(this) {
         apsSvc?.let { return it }
         val b = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
-            .invoke(null, "aps_service") as? android.os.IBinder ?: throw IllegalStateException(tr("本机没有 aps_service", "This phone has no aps_service"))
+            .invoke(null, "aps_service") as? android.os.IBinder ?: throw IllegalStateException(tr(S.vscreen_display_service_this_phone_has_no_aps))
         val s = Class.forName("android.aps.IHwApsManager\$Stub").getMethod("asInterface", android.os.IBinder::class.java).invoke(null, b)
-            ?: throw IllegalStateException(tr("aps_service 接口不可用", "aps_service interface unavailable"))
+            ?: throw IllegalStateException(tr(S.vscreen_display_service_aps_service_interface_unavailable))
         apsSvc = s
         s
     }
@@ -608,10 +1178,28 @@ class VScreenDisplayService : Binder {
 
     // ── commands (root way in) ────────────────────────────────────────────
 
-    private fun exec(
+    internal fun exec(
         argv: Array<String>, env: Array<String>?, cwd: String?, timeoutMs: Long,
         stdout: android.os.ParcelFileDescriptor, stderr: android.os.ParcelFileDescriptor,
     ): Int {
+        val denied = ExecAllowlist.check(
+            argv = argv,
+            env = env,
+            cwd = cwd,
+            ownPkg = com.kilon.agentvscreen.BuildConfig.APPLICATION_ID,
+            ownSourceDir = resolveOwnSourceDir(),
+        )
+        if (denied != null) {
+            System.err.println("vscreen-service: EXEC denied (${argv.firstOrNull()}): $denied")
+            runCatching {
+                android.os.ParcelFileDescriptor.AutoCloseOutputStream(stderr).use {
+                    it.write("EXEC_DENIED: $denied\n".toByteArray())
+                }
+            }
+            runCatching { stdout.close() }
+            runCatching { stderr.close() }
+            return 126
+        }
         val o = android.os.ParcelFileDescriptor.AutoCloseOutputStream(stdout)
         val e = android.os.ParcelFileDescriptor.AutoCloseOutputStream(stderr)
         val p = try {
@@ -772,9 +1360,13 @@ class VScreenDisplayService : Binder {
      * flinging on. Same start and end = tap (or long press with a long hold).
      * 1.2: [holdMs] < 0 = a swipe: even speed, no hold, the finger lifts while moving (lists fling).
      */
-    private fun injectDrag(displayId: Int, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int, holdMs: Int, epoch: Long): Boolean = synchronized(fence.lock(displayId)) {
-        if (!fence.admits(displayId, epoch)) return@synchronized false
-        if (!mayInject(displayId)) return@synchronized false
+    /** [dropped]: the system took the final event but would not deliver it (no window could get it, or its policy refused). */
+    private class DragResult(val ok: Boolean, val dropped: Boolean = false)
+
+    private fun injectDrag(displayId: Int, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int, holdMs: Int, epoch: Long): DragResult = synchronized(fence.lock(displayId)) {
+        if (!fence.admits(displayId, epoch)) return@synchronized DragResult(false)
+        if (!mayInject(displayId)) return@synchronized DragResult(false)
+        var dropped = false
         val downTime = SystemClock.uptimeMillis()
         var ok = true
         // 1.4.2-beta6: fenced out mid-gesture (takeover, Stop): no more events, and the finger is cancelled, not lifted.
@@ -818,12 +1410,16 @@ class VScreenDisplayService : Binder {
             if (!fenced) live()
             val end = motion(downTime, if (fenced) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP, lastX, lastY,
                 if (fenced) MOTION_FLAG_CANCELED else 0)
-            val sent = runCatching { inject(end, displayId, 1) }.getOrDefault(false) ||
+            // WAIT_FOR_RESULT answers false when InputDispatcher dropped the event (2.0.2-beta3, #48: on some ROMs the
+            // screen-off policy drops every injected touch on every display). The async retry still ends the finger.
+            val waited = runCatching { inject(end, displayId, 1) }
+            if (waited.getOrNull() == false && !fenced) dropped = true
+            val sent = waited.getOrDefault(false) ||
                 runCatching { inject(end, displayId, 0) }.getOrDefault(false)
             end.recycle()
             ok = sent && ok && !fenced
         }
-        ok
+        DragResult(ok, dropped)
     }
 
     // ── held fingers (multi-touch across calls) ──────────────────────────────
@@ -832,7 +1428,7 @@ class VScreenDisplayService : Binder {
     private class Gesture(val downTime: Long) { val list = ArrayList<Finger>(); var lastMs = SystemClock.uptimeMillis() }
     /** displayId -> fingers currently down, in down order. */
     private val fingers = HashMap<Int, Gesture>()
-    @Volatile private var fingerWatch = false
+    @Volatile private var fingerHandle: LoopWatchdog.Handle? = null
 
     private fun multi(g: Gesture, action: Int, flags: Int = 0): MotionEvent {
         val n = g.list.size
@@ -940,17 +1536,17 @@ class VScreenDisplayService : Binder {
 
     /** A finger nobody moved for [FINGER_MAX_IDLE_MS] is cancelled, so a dead app never leaves a finger down. */
     private fun startFingerWatch() {
-        if (fingerWatch) return
-        fingerWatch = true
-        Thread {
-            while (true) {
-                com.kilon.agentvscreen.host.quiet("VScreenDisplayService:508") { Thread.sleep(1_000) }
+        if (fingerHandle?.alive == true) return
+        fingerHandle = LoopWatchdog.process.startLoop("vscreen-fingers", critical = true) { ctx ->
+            while (ctx.active) {
+                Thread.sleep(1_000)
+                ctx.beat()
                 synchronized(fingers) {
                     val now = SystemClock.uptimeMillis()
                     fingers.entries.filter { now - it.value.lastMs > FINGER_MAX_IDLE_MS }.map { it.key }.forEach { cancelAll(it) }
                 }
             }
-        }.apply { isDaemon = true; name = "vscreen-fingers" }.start()
+        }
     }
 
     private fun atmService(): Any = runCatching {
@@ -958,7 +1554,10 @@ class VScreenDisplayService : Binder {
     }.getOrNull() ?: Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null)!!
 
     /** One root task as the system reports it: its display, child tasks (id, component), visibility, activity type, top activity. */
-    private class Root(val displayId: Int, val children: List<Pair<Int, String?>>, val visible: Boolean, val type: Int, val top: String?)
+    private class Root(val displayId: Int, val children: List<Pair<Int, String?>>, val visible: Boolean, val type: Int, val top: String?,
+                       val rootId: Int = -1, val mode: Int = TaskWindows.UNDEFINED, val raw: Any? = null) {
+        fun view() = TaskWindows.RootView(rootId, mode, type, children.map { it.first })
+    }
 
     private fun pub(o: Any, name: String): Any? = runCatching { o.javaClass.getField(name).get(o) }.getOrNull()
 
@@ -978,7 +1577,122 @@ class VScreenDisplayService : Binder {
             }.getOrDefault(0)
         }
         val top = (pub(o, "topActivity") as? android.content.ComponentName)?.flattenToShortString()
-        return Root(disp, kids, (pub(o, "visible") as? Boolean) ?: false, type, top)
+        val rootId = (ownId ?: pub(o, "stackId") as? Int) ?: -1
+        return Root(disp, kids, (pub(o, "visible") as? Boolean) ?: false, type, top, rootId, modeOf(o), o)
+    }
+
+    /** The window mode of a task / root task info (TaskInfo.getWindowingMode, or its configuration's). */
+    private fun modeOf(o: Any): Int = runCatching { o.javaClass.getMethod("getWindowingMode").invoke(o) as Int }.getOrElse {
+        runCatching {
+            val cfg = pub(o, "configuration") as android.content.res.Configuration
+            val wc = cfg.javaClass.getField("windowConfiguration").get(cfg)
+            wc.javaClass.getMethod("getWindowingMode").invoke(wc) as Int
+        }.getOrDefault(TaskWindows.UNDEFINED)
+    }
+
+    // ── 2.0.2-beta1: window modes on our screens ([TaskWindows]) ─────────────────────────────────────
+
+    /** (task, mode) pairs the system refused to make full screen: not tried again every second. */
+    private val windowGivenUp = HashSet<Pair<Int, Int>>()
+
+    /** Running leaf tasks (TaskInfo with their own window token), every display. */
+    private fun runningTasks(): List<Any> {
+        val a = atmService()
+        for (m in a.javaClass.methods.filter { it.name == "getTasks" }.sortedByDescending { it.parameterTypes.size }) {
+            val p = m.parameterTypes
+            val args: Array<Any?> = when {
+                p.size == 4 && p[3] == Int::class.javaPrimitiveType -> arrayOf(200, false, false, -1)
+                p.size == 3 -> arrayOf(200, false, false)
+                p.size == 1 -> arrayOf(200)
+                else -> continue
+            }
+            val r = runCatching { m.invoke(a, *args) as? List<*> }.getOrNull() ?: continue
+            return r.filterNotNull()
+        }
+        return emptyList()
+    }
+
+    /** The task's window token: its root task info when it is a root, else the running task list's entry. */
+    private fun tokenOf(taskId: Int, roots: List<Root>): Any? {
+        roots.firstOrNull { it.rootId == taskId }?.raw?.let { o -> pub(o, "token")?.let { return it } }
+        return runningTasks().firstOrNull { pub(it, "taskId") == taskId }?.let { pub(it, "token") }
+    }
+
+    private fun applyWct(build: (wct: Any, tokenClass: Class<*>) -> Unit) {
+        val wctClass = Class.forName("android.window.WindowContainerTransaction")
+        val tokenClass = Class.forName("android.window.WindowContainerToken")
+        val wct = wctClass.getConstructor().newInstance()
+        build(wct, tokenClass)
+        val a = atmService()
+        val org = a.javaClass.getMethod("getWindowOrganizerController").invoke(a)!!
+        org.javaClass.getMethod("applyTransaction", wctClass).invoke(org, wct)
+    }
+
+    /**
+     * Make one task full screen ([TaskWindows.Fix]). Through a window container transaction (Android 11+, the system's
+     * own way, MANAGE_ACTIVITY_TASKS), else the older setTaskWindowingMode. Returns how, or throws.
+     */
+    private fun makeFullscreen(fix: TaskWindows.Fix): String {
+        val notes = ArrayList<String>()
+        val wct = runCatching {
+            val roots = rootTasks()
+            val token = tokenOf(fix.taskId, roots) ?: error("no window token for task ${fix.taskId}")
+            if (fix.detach) applyWct { w, tc ->
+                // A null parent is the display's own task area: the task leaves its split parent, alone, as a root.
+                w.javaClass.getMethod("reparent", tc, tc, Boolean::class.javaPrimitiveType).invoke(w, token, null, true)
+            }
+            applyWct { w, tc ->
+                w.javaClass.getMethod("setWindowingMode", tc, Int::class.javaPrimitiveType).invoke(w, token, TaskWindows.FULLSCREEN)
+                if (fix.toBack) w.javaClass.getMethod("reorder", tc, Boolean::class.javaPrimitiveType).invoke(w, token, false)
+            }
+        }
+        if (wct.isSuccess && settled(fix.taskId)) return "transaction"
+        wct.exceptionOrNull()?.let { notes += "transaction: " + causeText(it) }
+        val legacy = runCatching {
+            val a = atmService()
+            a.javaClass.getMethod("setTaskWindowingMode", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+                .invoke(a, fix.taskId, TaskWindows.FULLSCREEN, !fix.toBack)
+        }
+        if (legacy.isSuccess && settled(fix.taskId)) return "setTaskWindowingMode"
+        legacy.exceptionOrNull()?.let { notes += "setTaskWindowingMode: " + causeText(it) }
+        error(notes.ifEmpty { listOf("still ${TaskWindows.name(fix.fromMode)}") }.joinToString("; "))
+    }
+
+    private fun causeText(t: Throwable): String {
+        val e = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+        return "${e.javaClass.simpleName}: ${e.message}".take(160)
+    }
+
+    /** The task's root is full screen now (the system applies a transaction at once; one short wait for slower ROMs). */
+    private fun settled(taskId: Int): Boolean {
+        repeat(3) { i ->
+            if (i > 0) Thread.sleep(80)
+            val r = runCatching { rootTasks().firstOrNull { rt -> rt.children.any { it.first == taskId } || rt.rootId == taskId } }.getOrNull()
+            if (r != null && TaskWindows.isFullscreen(r.mode)) return true
+        }
+        return false
+    }
+
+    /**
+     * Every app task on [displayId] full screen ([TaskWindows.fixes]). Returns (fixed, failed rows (task, component,
+     * why)). Only on a screen of ours, never the main screen.
+     */
+    private fun normalizeWindows(displayId: Int): Pair<List<String>, List<Triple<Int, String?, String>>> {
+        if (displayId <= android.view.Display.DEFAULT_DISPLAY || !mayInject(displayId)) return emptyList<String>() to emptyList()
+        val roots = rootTasks().filter { it.displayId == displayId }
+        val fixes = synchronized(windowGivenUp) { TaskWindows.fixes(roots.map { it.view() }, windowGivenUp) }
+        val done = ArrayList<String>(); val failed = ArrayList<Triple<Int, String?, String>>()
+        for (f in fixes) {
+            val comp = roots.firstNotNullOfOrNull { r -> r.children.firstOrNull { it.first == f.taskId }?.second }
+            runCatching { makeFullscreen(f) }
+                .onSuccess { done += "task ${f.taskId} ${TaskWindows.name(f.fromMode)} -> fullscreen ($it)" }
+                .onFailure {
+                    synchronized(windowGivenUp) { windowGivenUp += f.taskId to f.fromMode }
+                    failed += Triple(f.taskId, comp, it.message ?: it.javaClass.simpleName)
+                }
+        }
+        if (done.isNotEmpty() || failed.isNotEmpty()) System.err.println("vscreen-service: windows on $displayId: $done failed=$failed")
+        return done to failed
     }
 
     /** Every root task on every display, top first per display (ActivityTaskManager, display-scoped by the system itself). */
@@ -1012,27 +1726,21 @@ class VScreenDisplayService : Binder {
         val m = runCatching { atm.javaClass.getMethod("moveRootTaskToDisplay", ip, ip) }.getOrNull()
             ?: atm.javaClass.getMethod("moveStackToDisplay", ip, ip)
         // On some ROMs (vivo) an app task sits inside another root task: the system only knows the root's id.
-        val root = runCatching { rootIdOf(taskId) }.getOrNull()
-        val ids = listOfNotNull(root, taskId).distinct()
+        // 2.0.2-beta1: only a root that holds this task alone. A split-screen parent is never moved (the user's other
+        // app went along): the task is taken out of it first, alone ([TaskWindows]).
+        val findRoot = { runCatching { rootTasks().firstOrNull { r -> r.rootId == taskId || r.children.any { it.first == taskId } } }.getOrNull() }
+        var root = findRoot()
+        if (TaskWindows.detachBeforeMove(root?.view(), taskId)) {
+            makeFullscreen(TaskWindows.Fix(taskId, root!!.mode, detach = true, toBack = false))
+            root = findRoot()
+        }
+        val ids = TaskWindows.moveIds(root?.view(), taskId)
         var last: Throwable? = null
         for (id in ids) {
             try { m.invoke(atm, id, displayId); return } catch (t: Throwable) { last = t }
         }
         val e = (last as? java.lang.reflect.InvocationTargetException)?.targetException ?: last
         throw IllegalStateException("tried root ${ids.joinToString("/")}: ${e?.javaClass?.simpleName}: ${e?.message}")
-    }
-
-    /** The root task that holds [taskId] (its own id when it is a root). */
-    private fun rootIdOf(taskId: Int): Int? {
-        val a = atmService()
-        val list = runCatching { a.javaClass.getMethod("getAllRootTaskInfos").invoke(a) }
-            .getOrElse { a.javaClass.getMethod("getAllStackInfos").invoke(a) } as List<*>
-        for (o in list.filterNotNull()) {
-            val own = (pub(o, "taskId") ?: pub(o, "stackId")) as? Int
-            val kids = (pub(o, "childTaskIds") ?: pub(o, "taskIds")) as? IntArray
-            if (own == taskId || kids?.contains(taskId) == true) return own
-        }
-        return null
     }
 
     private fun create(name: String, w: Int, h: Int, dpi: Int, requested: Int, surface: Surface?): VirtualDisplay {
@@ -1078,11 +1786,18 @@ class VScreenDisplayService : Binder {
         override fun getOpPackageName(): String = SHELL_PKG
         override fun getApplicationContext(): Context = this
         override fun getAttributionSource(): AttributionSource =
-            if (Build.VERSION.SDK_INT >= 31) AttributionSource.Builder(android.os.Process.myUid()).setPackageName(SHELL_PKG).build()
-            else super.getAttributionSource()
+            if (Build.VERSION.SDK_INT >= 31) {
+                val uid = android.os.Process.myUid()
+                val builder = AttributionSource.Builder(uid)
+                attributionPackageForUid(uid)?.let { builder.setPackageName(it) }
+                builder.build()
+            } else super.getAttributionSource()
     }
 
     companion object {
+        /** Parallel `cmd appops get` reads in a full sound scan ([Sound.scanAll]). */
+        private const val SCAN_WORKERS = 8 // private: public Int constants here are binder call codes (V142Beta6Test)
+        internal fun attributionPackageForUid(uid: Int): String? = if (uid == 0) null else SHELL_PKG
         const val DESCRIPTOR = "com.kilon.agentvscreen.core.VScreenDisplayService"
         const val CREATE = FIRST_CALL_TRANSACTION
         const val RELEASE = FIRST_CALL_TRANSACTION + 1
@@ -1131,6 +1846,38 @@ class VScreenDisplayService : Binder {
          * op 5 UNHOLD -> unheld count
          */
         const val GATE = FIRST_CALL_TRANSACTION + 23
+        /** Protocol 19: set DISPLAY_IME_POLICY_HIDE directly inside the privileged service (no sh -c / app_process). */
+        const val HIDE_IME = FIRST_CALL_TRANSACTION + 24
+        /** Protocol 19: restore focus from our virtual display back to the already-visible top app task on display 0. */
+        const val RESTORE_MAIN_FOCUS = FIRST_CALL_TRANSACTION + 25
+        /** Optional read-only probe for per-display interactive state (PROTOCOL remains 19). */
+        const val IS_DISPLAY_INTERACTIVE = FIRST_CALL_TRANSACTION + 26
+        /**
+         * 2.0.2-beta1 (protocol 20): every app task on a screen of ours full screen ([TaskWindows]). in displayId
+         * out: status, n, n x line (what changed), m, m x (taskId, component|null, why) the system refused.
+         * LIST_TASKS rows end with the root's window mode; MOVE_TASK takes a task out of a split parent alone.
+         */
+        const val NORMALIZE_WINDOWS = FIRST_CALL_TRANSACTION + 27
+        /**
+         * 2.0.2-beta2 (protocol 21): the clipboard, written and read as this service's user (shell), so pasting text
+         * does not depend on the app being in front (some systems refuse background apps the clipboard) and the
+         * user's own clip can be put back (the shell may read it; a background app may not).
+         * op 0 PUT in text, label  out: status, previousRead(0/1)   (saves the user's clip, then puts ours, marked
+         *      sensitive and with the system's clipboard preview suppressed)
+         * op 1 RESTORE              out: status, how ("restored" | "cleared" | "kept": the clip is no longer ours)
+         */
+        const val CLIP = FIRST_CALL_TRANSACTION + 28
+        /** Protocol 23: in displayId; out status, targeted wake issued (0/1). */
+        const val WAKE_DISPLAY = FIRST_CALL_TRANSACTION + 29
+        /** Protocol 24: in displayId; out status, per-display userActivity heartbeat issued (0/1). */
+        const val KEEP_DISPLAY_AWAKE = FIRST_CALL_TRANSACTION + 30
+        /**
+         * Protocol 25: on-demand sleep. Out status, screens released. Screens, held apps and muted sound are given
+         * back; the process and its Gate stay, so any local request still wakes the app ([sleepKeepingGate]).
+         */
+        const val SLEEP = FIRST_CALL_TRANSACTION + 31
+        private const val WAKE_REASON_APPLICATION = 2 // PowerManager.WAKE_REASON_APPLICATION (@hide).
+        private const val USER_ACTIVITY_EVENT_OTHER = 0 // PowerManager.USER_ACTIVITY_EVENT_OTHER (@hide).
         /** The rule of [mayInject]: never the main screen; a display this service created, or one the app owns. */
         /**
          * 2.0.0-beta12 (test on HONOR: `key back`, `esc` did nothing on the screen while enter/del worked): BACK went in
@@ -1152,22 +1899,36 @@ class VScreenDisplayService : Binder {
             targetDisplayId != android.view.Display.DEFAULT_DISPLAY &&
                 ownPkg.isNotBlank() &&
                 taskPackages.any { it == ownPkg }
+        /** True if [file] is a symbolic link (uses NIO lstat on API 26+/JVM and Os.lstat as fallback). */
+        internal fun isSymlink(file: java.io.File): Boolean {
+            if (runCatching { java.nio.file.Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)) return true
+            return runCatching {
+                val st = android.system.Os.lstat(file.path)
+                st.st_mode != 0 && android.system.OsConstants.S_ISLNK(st.st_mode)
+            }.getOrDefault(false)
+        }
         /** The newest call code; onTransact serves CREATE..LAST_CALL. A new code moves this. */
-        const val LAST_CALL = GATE
+        const val LAST_CALL = SLEEP
         /** Apps the service silenced, so a service that was killed gives them back on its next start. Shell-owned. */
         const val FILE = "/data/local/tmp/agent-vscreen-muted.json"
+        /** How long a new helper waits for an old one to leave the port before its Gate moves on. */
+        const val HANDOVER_MS = 6_000L
+        /** How often a helper checks it has not been replaced. */
+        const val OWNER_CHECK_MS = 2_000L
         /** "allow" / "ignore" / "default" … as `appops get` says it, or null when it cannot be read. */
         /** The package's own PLAY_AUDIO record ("default" when it has none); null when the output says nothing. */
         fun parsePlayAudio(out: String): String? =
             PlayAudio.parse(out).pkg ?: if (out.contains("No operations", true) || out.contains("PLAY_AUDIO")) "default" else null
         /** MotionEvent.FLAG_CANCELED (public from API 33; older input stacks ignore the bit, the CANCEL action carries it). */
         private const val MOTION_FLAG_CANCELED = 0x20
+        /** android.view.WindowManager.DISPLAY_IME_POLICY_HIDE (API 31). */
+        private const val DISPLAY_IME_POLICY_HIDE = 2
         /** A held finger with no update for this long is cancelled by the service. */
         const val FINGER_MAX_IDLE_MS = 30_000L
         /** A display nobody touched for this long (app gone) is released. */
         const val ORPHAN_MS = 20 * 60_000L
         /** Bump when the protocol changes, so Shizuku restarts an old service process. */
-        const val PROTOCOL = 18
+        const val PROTOCOL = 26
         /** Shizuku's reserved "destroy user service" transaction. */
         const val DESTROY_CODE = 16777115
         private const val SHELL_PKG = "com.android.shell"

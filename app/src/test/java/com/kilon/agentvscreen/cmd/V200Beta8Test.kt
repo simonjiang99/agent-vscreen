@@ -433,7 +433,7 @@ class V200Beta8Test {
         assertEquals(1, matched.size)
 
         val lines = formatSystemToasts(matched, vdPkg = "com.demo.app", mainTopPkg = "com.launcher", fromMs = 10_000L, toMs = 11_000L)
-        assertEquals(listOf("toast：您已处于开发者模式（-0.8s）"), lines)
+        assertEquals(listOf("toast：“您已处于开发者模式”（-0.8s）"), lines)
 
         val sameMainLines = formatSystemToasts(matched, vdPkg = "com.demo.app", mainTopPkg = "com.demo.app", fromMs = 10_000L, toMs = 11_000L)
         assertEquals(1, sameMainLines.size)
@@ -845,25 +845,44 @@ class V200Beta8Test {
         val srcBResp = pubServer.route(pubReq("POST", "/mcp", """{"jsonrpc":"2.0","id":1,"method":"initialize"}""", src = "198.51.100.20"))
         assertEquals("source B must not be locked out by source A", 401, srcBResp.status)
 
-        // 3) Per-source pending pairing cap = 1, global cap = 3, and coalesced pairing notifications.
+        // 3) Per-source pending pairing cap = 1, card shown right away, and open card cap = 3 (extra requests queue).
         val regBody = """{"client_name":"ClientA","redirect_uris":["http://127.0.0.1:6274/cb"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"}"""
         val regResp = pubServer.route(pubReq("POST", "/oauth/register", regBody, src = "198.51.100.20"))
         assertEquals(201, regResp.status)
         val cid = JSONObject(String(regResp.body)).getString("client_id")
         val challenge = "A".repeat(43)
         fun authQuery(state: String) = "/oauth/authorize?response_type=code&client_id=$cid&redirect_uri=${URLEncoder.encode("http://127.0.0.1:6274/cb", "UTF-8")}&code_challenge=$challenge&code_challenge_method=S256&resource=${URLEncoder.encode("$base/mcp", "UTF-8")}&scope=look&state=$state"
+        fun extractCode(resp: ApiServer.Resp): String {
+            val m = Regex("""<div class="code">([A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4})</div>""").find(String(resp.body))
+            assertNotNull("pairing HTML must contain 8-char code", m)
+            return m!!.groupValues[1]
+        }
 
-        // Source 1 creates 1st pending pairing -> 200; same source 2nd -> 429.
-        assertEquals(200, pubServer.route(pubReq("GET", authQuery("s1a"), src = "203.0.113.1")).status)
+        // Source 1 creates 1st queued pairing -> 200; same source 2nd -> 429; its card is shown right away.
+        val r1 = pubServer.route(pubReq("GET", authQuery("s1a"), src = "203.0.113.1"))
+        assertEquals(200, r1.status)
         assertEquals(429, pubServer.route(pubReq("GET", authQuery("s1b"), src = "203.0.113.1")).status)
+        assertNotNull("remote /oauth/authorize shows its StrongConfirm card right away", StrongConfirm.publicPairingNotificationSpec(fakeNow.get()))
+
+        // Entering source 1's code reopens the StrongConfirm card with source address and single-pairing spec.
+        val c1 = PublicOAuth.claimPairingByCode(ctx, extractCode(r1), openActivity = false)
+        assertTrue("expected Opened, got $c1", c1 is PublicOAuth.ClaimResult.Opened)
         val spec1 = StrongConfirm.publicPairingNotificationSpec(fakeNow.get())
         assertNotNull(spec1)
         assertTrue("single pairing notification should show pairing code: ${spec1!!.second}", spec1.second.contains("配对码"))
 
-        // Distinct sources 2 & 3 succeed (global cap = 3); source 4 hits 429; notification coalesces to "有 3 个配对请求".
-        assertEquals(200, pubServer.route(pubReq("GET", authQuery("s2"), src = "203.0.113.2")).status)
-        assertEquals(200, pubServer.route(pubReq("GET", authQuery("s3"), src = "203.0.113.3")).status)
-        assertEquals(429, pubServer.route(pubReq("GET", authQuery("s4"), src = "203.0.113.4")).status)
+        // Distinct sources 2, 3, and 4 are all accepted (no global DoS at /oauth/authorize).
+        val r2 = pubServer.route(pubReq("GET", authQuery("s2"), src = "203.0.113.2"))
+        val r3 = pubServer.route(pubReq("GET", authQuery("s3"), src = "203.0.113.3"))
+        val r4 = pubServer.route(pubReq("GET", authQuery("s4"), src = "203.0.113.4"))
+        assertEquals(200, r2.status)
+        assertEquals(200, r3.status)
+        assertEquals(200, r4.status)
+
+        // Claiming 2 & 3 succeeds (active claimed cap = 3); claiming 4th returns TooManyActive; spec coalesces to "有 3 个配对请求".
+        assertTrue(PublicOAuth.claimPairingByCode(ctx, extractCode(r2), openActivity = false) is PublicOAuth.ClaimResult.Opened)
+        assertTrue(PublicOAuth.claimPairingByCode(ctx, extractCode(r3), openActivity = false) is PublicOAuth.ClaimResult.Opened)
+        assertEquals(PublicOAuth.ClaimResult.TooManyActive, PublicOAuth.claimPairingByCode(ctx, extractCode(r4), openActivity = false))
         val spec3 = StrongConfirm.publicPairingNotificationSpec(fakeNow.get())
         assertNotNull(spec3)
         assertEquals("有 3 个配对请求", spec3!!.first)

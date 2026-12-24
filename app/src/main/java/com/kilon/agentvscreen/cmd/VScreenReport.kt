@@ -1,5 +1,7 @@
 package com.kilon.agentvscreen.cmd
 
+import com.kilon.agentvscreen.core.Clock
+import com.kilon.agentvscreen.S
 import com.kilon.agentvscreen.I18n
 import com.kilon.agentvscreen.tr
 
@@ -13,6 +15,7 @@ import com.kilon.agentvscreen.cmd.NativeOffloadResult
 import com.kilon.agentvscreen.core.BackgroundOperation
 import com.kilon.agentvscreen.core.VScreenActivity
 import com.kilon.agentvscreen.core.VScreenDisplay
+import com.kilon.agentvscreen.core.VScreenMap
 import com.kilon.agentvscreen.core.VScreenOcr
 import com.kilon.agentvscreen.core.VScreenPerception
 import com.kilon.agentvscreen.core.VScreenRecorder
@@ -55,7 +58,12 @@ internal data class El(val n: Int, val text: String, val box: Rect, val fromA11y
                        /** 2.0.0-beta8 (L.3): non-clickable text inside a Toolbar/ActionBar container, preferred for page titles. */
                        val toolbarTitle: Boolean = false,
                        /** 2.0.0-beta16 (Item 5): bounds of plain child accessibility text nodes absorbed into this container. */
-                       val textBoxes: List<Rect> = emptyList()) {
+                       val textBoxes: List<Rect> = emptyList(),
+                       /** 2.1.0-beta1: the app that owns the node (result fields only; null elsewhere). */
+                       val pkg: String? = null,
+                       val fieldExcluded: Boolean = false,
+                       /** Tight OCR visual text bounds proven for this cell (used only for drag-box hit fallback, never layout/resolve). */
+                       val visualBox: Rect? = null) {
     val placeholder: Boolean get() = kind != ElKind.TEXT
     /** Nothing can be done with it: plain words. */
     val plain: Boolean get() = !clickable && !editable && !scrollable && checked == null && !password
@@ -64,16 +72,16 @@ internal data class El(val n: Int, val text: String, val box: Rect, val fromA11y
     /** The words shown for it. */
     val label: String get() = when (kind) {
         ElKind.TEXT -> text
-        ElKind.EMPTY_INPUT -> tr("（空输入框", "(empty input box") + (hint?.let { " $it" } ?: "") + tr("）", ")")
-        ElKind.NO_TEXT -> if (detected) tr("（无文字 图标）", "(no text icon)") else tr("（无文字", "(no text") + (hint?.let { " $it" } ?: "") + tr("）", ")")
-        ElKind.LINK -> tr("（链接/标识 ${hint ?: "?"} 字）", "(link / id, ${hint ?: "?"} chars)")
+        ElKind.EMPTY_INPUT -> tr(S.vscreen_report_empty_input_box) + (hint?.let { " $it" } ?: "") + tr(S.agent_guide_text_2)
+        ElKind.NO_TEXT -> if (detected) tr(S.vscreen_report_no_text_icon) else tr(S.vscreen_report_no_text) + (hint?.let { " $it" } ?: "") + tr(S.agent_guide_text_2)
+        ElKind.LINK -> tr(S.vscreen_report_link_id_chars, hint ?: "?")
     }
     val flags: String get() = buildList {
-        if (editable) add(tr("可输入", "input")) else if (clickable) add(tr("可点", "tappable"))
-        if (scrollable) add(tr("可滚动", "scrollable"))
-        checked?.let { add(if (it) tr("已选", "checked") else tr("未选", "unchecked")) }
-        if (focused && editable) add(tr("有焦点", "focused"))
-        if (password) add(tr("密码", "password"))
+        if (editable) add(tr(S.vscreen_report_input)) else if (clickable) add(tr(S.vscreen_report_tappable))
+        if (scrollable) add(tr(S.vscreen_report_scrollable))
+        checked?.let { add(if (it) tr(S.vscreen_report_checked) else tr(S.vscreen_report_unchecked)) }
+        if (focused && editable) add(tr(S.vscreen_report_focused))
+        if (password) add(tr(S.vscreen_report_password))
     }.joinToString(" ")
     fun json(): org.json.JSONObject = org.json.JSONObject().put("n", n).put("text", if (placeholder) "" else text)
         .put("x", box.centerX()).put("y", box.centerY())
@@ -127,7 +135,7 @@ internal class ActLoudCtx(
     val startPkg: String?,
     val firstActionMask: com.kilon.agentvscreen.core.Mask?,
     val beforeChanged: Boolean,
-    val afterStartMs: Long,
+    val afterStartMs: Long, // wall time: bounds the frame-history search
     val forced: Boolean,
     val replayWindow: LongArray? = null,
     val prevReturnAt: Long? = null,
@@ -135,6 +143,10 @@ internal class ActLoudCtx(
     val rulesFired: List<RuleFired> = emptyList(),
     val hasRules: Boolean = false,
     val usedHold: Boolean = false,
+    val hasBefore: Boolean = false,
+    val beforeFailed: Boolean = false,
+    val segmentSig: Int? = null,
+    val afterStartMonoAt: Long = Clock.monoMs(),
 )
 
 internal object Report {
@@ -193,36 +205,54 @@ internal object Report {
 internal fun timeHintPart(sinceLastMs: Long?): String {
     if (sinceLastMs == null || sinceLastMs < 0L || sinceLastMs > Report.TIME_HINT_MAX_MS) return ""
     val sec = "${(sinceLastMs / 100) / 10.0}s"
-    return tr(" · 距上次回复 $sec", " · $sec since last reply")
+    return tr(S.vscreen_report_since_last_reply, sec)
 }
 
 // ── elements ─────────────────────────────────────────────────────────
 
 /** The accessibility side of the elements (no OCR): what nodes say, where, and what can be done with them (n = 0). */
-internal fun a11yRaw(d: VScreenDisplay): List<El> {
+internal fun a11yRaw(d: VScreenDisplay, keepCells: Boolean = false): List<El> =
+    a11yRaw(com.kilon.agentvscreen.core.A11yTree.snapshot(d.displayId), d.width, d.height, keepCells) { d.toFrame(it) }
+
+internal fun a11yRaw(tree: com.kilon.agentvscreen.core.A11yTree.Snapshot, width: Int, height: Int,
+                     keepCells: Boolean, toFrame: (Rect) -> Rect): List<El> {
     val raw = ArrayList<El>()
-    val screenArea = d.width.toLong() * d.height
+    val screenArea = width.toLong() * height
     // 1.1: a clickable container with no words of its own (a list row, a card, a search box drawn by the app) takes the
     // words of the plain text nodes inside it, and those nodes are not listed again: one line per thing a person
     // would tap, with the words they would read on it. A wordless node is listed only when it is small (an icon
     // button); big wordless wrappers are layout, not targets. Its view id (stable across rotating placeholder
     // words) is shown when the app gives one.
     fun walk(node: com.kilon.agentvscreen.core.A11yTree.Node, inToolbar: Boolean = false) {
-        if (raw.size > 400) return
+        if (!keepCells && raw.size > 400) return
         val n = node.info
         val visible = node.visible
+        // Virtual children can disappear during traversal. Cross-check the captured siblings with OCR.
         val text = if (visible) node.words?.takeIf { !isJunkLabel(it) } else null
         val actionable = n.isClickable || n.isEditable || n.isCheckable || n.isScrollable
         // 1.4.0-beta13 (test L18a): the system gives bounds in INPUT space; everything we read, show and tap is in the
         // upright frame space. They differ when the logical display is letterboxed in the picture (a rotated app on a
         // screen built the other way); unmapped, a tap on "9" was named "beside 9" and element taps were mapped twice.
-        val b = d.toFrame(node.box)
-        val inside = visible && b.width() > 0 && b.height() > 0 && b.centerX() in 0 until d.width && b.centerY() in 0 until d.height
+        val b = toFrame(node.box)
+        val inside = visible && b.width() > 0 && b.height() > 0 && b.centerX() in 0 until width && b.centerY() in 0 until height
         val area = b.width().toLong() * b.height()
         val big = area > screenArea / 4
         val start = raw.size
         val nextToolbar = inToolbar || (node.className?.let { it.contains("Toolbar", ignoreCase = true) || it.contains("ActionBar", ignoreCase = true) } == true)
         node.children.forEach { walk(it, nextToolbar) }
+        if (keepCells && visible && !b.isEmpty) {
+            val search = n.isClickable && ((n.viewIdResourceName?.substringAfterLast('/') ?: "") +
+                " " + (n.className ?: "")).contains("search", ignoreCase = true)
+            val clipped = text != null && !n.isScrollable &&
+                (b.left < 0 || b.top < 0 || b.right > width || b.bottom > height)
+            if (n.isPassword || n.isEditable || search || clipped) {
+                // Skip a large wrapper itself, not its descendants. A password leaf still masks its pixels.
+                if (!big || (n.isPassword && n.childCount == 0)) raw += El(0, "", b, true,
+                    password = n.isPassword, editable = n.isEditable, search = search, fieldExcluded = true, kind = ElKind.NO_TEXT)
+                return
+            }
+        }
+        val pkg = if (keepCells) n.packageName?.toString() else null
         if (!inside || !(text != null || (actionable && !big) || n.isEditable)) return
         var words: Pair<ElKind, String>? = text?.let { tidy(it) }
         var absorbedInner = false
@@ -231,9 +261,10 @@ internal fun a11yRaw(d: VScreenDisplay): List<El> {
             // Plain words drawn inside this tappable node (not inside a tappable child of it).
             val inner = (start until raw.size).filter { i -> raw[i].let { it.plain && !it.placeholder && b.contains(it.box.centerX(), it.box.centerY()) } }
             if (inner.isNotEmpty()) {
-                words = ElKind.TEXT to inner.map { raw[it].text }.distinct().joinToString(" · ").let { if (it.length > 60) it.take(58) + "…" else it }
+                words = ElKind.TEXT to containerWords(inner.map { raw[it].text })
                 absorbedBoxes = inner.map { Rect(raw[it].box) }
-                inner.asReversed().forEach { raw.removeAt(it) }
+                // Result fields keep the inner words as their own cells: the container is only a route target.
+                if (!keepCells) inner.asReversed().forEach { raw.removeAt(it) }
                 absorbedInner = true
             }
         }
@@ -252,14 +283,19 @@ internal fun a11yRaw(d: VScreenDisplay): List<El> {
             iconButton = node.isIconButton && !absorbedInner,
             heading = node.heading,
             toolbarTitle = inToolbar && !n.isClickable && node.hasText,
-            textBoxes = absorbedBoxes))
+            textBoxes = absorbedBoxes, pkg = pkg))
     }
-    com.kilon.agentvscreen.core.A11yTree.snapshot(d.displayId).roots.forEach { walk(it, false) }
+    tree.roots.forEach { walk(it, false) }
+    // A nearby text node is not proof that a duplicated field or exclusion mask is redundant.
+    if (keepCells) return raw.distinctBy { listOf(it.key, it.box, it.pkg, it.password, it.editable, it.search, it.fieldExcluded, it.textBoxes) }
     // Same element at (nearly) the same place: once.
     val out = ArrayList<El>()
     for (r in raw) if (out.none { it.key == r.key && Math.abs(it.box.centerX() - r.box.centerX()) <= 20 && Math.abs(it.box.centerY() - r.box.centerY()) <= 20 }) out += r
     return out
 }
+/** The name a tappable container takes from the plain words inside it, the same in reports, lessons and routes. */
+internal fun containerWords(texts: List<String>): String =
+    texts.distinct().joinToString(" · ").let { if (it.length > 60) it.take(58) + "…" else it }
 /** Internal names that are not words on the screen: hex hashes, code identifiers (virtualNode). */
 private val HEXISH = Regex("^[0-9a-fA-F]{5,}$")
 private val CODE_ID = Regex("^[a-z]{3,}[A-Z][a-z]+[A-Za-z0-9]*$")
@@ -368,7 +404,7 @@ internal fun mergeElements(screenHeight: Int, a11y: List<El>, ocr: List<VScreenO
         val a = if (a0 in tappable && !a0.clickable) a0.copy(clickable = true) else a0
         if (!a.placeholder && DIGIT.containsMatchIn(a.text) && a.text.length <= 24) {
             val drawn = items.filter { it !in usedOcr && Rect(a.box).apply { inset(-8, -8) }.contains(it.box.centerX(), it.box.centerY()) && DIGIT.containsMatchIn(it.text) }
-            val drawnText = drawn.joinToString(" ") { it.text.trim() }
+            val drawnText = ScreenText.clean(drawn.joinToString(" ") { it.text.trim() }, maxLen = 0)
             if (drawn.isNotEmpty() && VScreenOcr.norm(drawnText) != VScreenOcr.norm(a.text) && !VScreenOcr.norm(drawnText).contains(VScreenOcr.norm(a.text))) {
                 usedOcr += drawn
                 val w = tidy(drawnText)
@@ -383,7 +419,7 @@ internal fun mergeElements(screenHeight: Int, a11y: List<El>, ocr: List<VScreenO
             if (inner.isNotEmpty()) {
                 usedOcr += inner
                 val row = maxOf(16, screenHeight / 120)
-                val words = inner.sortedWith(compareBy({ it.box.centerY() / row }, { it.box.centerX() })).joinToString(" · ") { it.text.replace('\n', ' ').trim() }
+                val words = inner.sortedWith(compareBy({ it.box.centerY() / row }, { it.box.centerX() })).joinToString(" · ") { ScreenText.clean(it.text, maxLen = 0) }
                 val w = tidy(words)
                 out += a.copy(text = if (w.first == ElKind.TEXT) w.second else "", kind = w.first, hint = if (w.first == ElKind.LINK) w.second else null)
                 continue
@@ -393,7 +429,7 @@ internal fun mergeElements(screenHeight: Int, a11y: List<El>, ocr: List<VScreenO
     }
     for (it in items) {
         if (it in usedOcr) continue
-        val t = it.text.replace('\n', ' ').trim()
+        val t = ScreenText.clean(it.text, maxLen = 0)
         val nt = VScreenOcr.norm(t)
         // 1.3: one source per place. Where the app's own element has words (its text, its description, or a hidden
         // link), those are the element: the OCR reading of the same place is not listed again. Before, both were listed
@@ -453,7 +489,14 @@ internal class Snap(val frame: Bitmap?, val version: Long, val items: List<VScre
                     /** Set when the words could not be read (both engines failed) or the accurate one fell back: said in 【注意】. */
                     val ocrProblem: String? = null, val ocrFallback: String? = null,
                     /** 1.4.2: set when the picture is an old one the screen could not refresh (asleep / parked): said in 【注意】. */
-                    val staleNote: String? = null)
+                    val staleNote: String? = null, val taskCount: Int? = null)
+
+internal fun Notes.addTaskNote(taskCount: Int?) {
+    when (taskCount) {
+        null -> add("NOT_CONNECTED", tr(S.vscreen_tasks_unreadable))
+        0 -> add("NO_APP", tr(S.vscreen_report_no_app_on_the_screen))
+    }
+}
 
 /**
  * 1.4.2 (pure): whether the picture must be called old. No new frame since the look asked for one is normal for a still
@@ -464,9 +507,8 @@ internal fun staleFrameNote(lastFrameAtMs: Long, askedAtMs: Long, nowMs: Long, o
     if (lastFrameAtMs <= 0L || lastFrameAtMs >= askedAtMs) return null
     if (on != false && !parked) return null
     val s = ((nowMs - lastFrameAtMs) / 1000).coerceAtLeast(0)
-    val why = if (parked) tr("副屏处于省电停放", "the screen is parked to save power") else tr("副屏在休眠", "the screen is asleep")
-    return tr("画面是 $s 秒前的旧画面（$why，没有产生新画面）：可能不是应用现在的样子，先 look 确认再动作",
-        "The picture is $s s old ($why and drew no new frame): it may not be what the app shows now; look again before acting")
+    val why = if (parked) tr(S.vscreen_report_the_screen_is_parked_to) else tr(S.vscreen_report_the_screen_is_asleep)
+    return tr(S.vscreen_report_the_picture_is_s_old, s, why)
 }
 
 private val snapPool = java.util.concurrent.Executors.newCachedThreadPool { r -> Thread(r, "vscreen-snap").apply { isDaemon = true } }
@@ -480,49 +522,84 @@ private val snapPool = java.util.concurrent.Executors.newCachedThreadPool { r ->
  *  - The accessibility walk and the foreground lookup run in parallel with the OCR.
  *  - If the picture changed while it was being read (a page still fading in), it is read once more.
  */
-internal fun VScreenOffloadHandler.snapshot(d: VScreenDisplay, freshMs: Long = 100L): Snap {
-    VScreenPerception.ensure(d)
+internal fun VScreenOffloadHandler.snapshot(d: VScreenDisplay, freshMs: Long = 100L, fields: Boolean = false): Snap {
+    if (!fields) VScreenPerception.ensure(d)
     var attempt = 0
     while (true) {
         val t0 = SystemClock.elapsedRealtime()
         d.requestFreshFrame()
         d.awaitFrameAfter(t0, freshMs)
-        val fv = d.latestWithVersion()
+        if (d.needsUsableRecovery()) d.awaitUsableFrame(700L)
+        val fv = d.latestUsableWithVersion()
         val frameEpochMs = System.currentTimeMillis()
-        val a11yF = snapPool.submit<List<El>> { runCatching { a11yRaw(d) }.getOrDefault(emptyList()) }
-        val actF = snapPool.submit<String?> { runCatching { VScreenShell.topActivity(d.displayId) }.getOrNull() }
+        val a11yF = snapPool.submit<List<El>> { a11yRaw(d, keepCells = fields) }
+        fun readTree(): List<El> = try {
+            a11yF.get(3, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            // An intentionally empty tree permits OCR. A failed walk may have lost privacy masks.
+            if (fields) throw BackgroundOperation.ActionError("NO_FRAME", tr(S.field_unavailable))
+            emptyList()
+        }
+        val tasksF = snapPool.submit(java.util.concurrent.Callable { VScreenShell.taskSource(d.displayId) })
         // 2.0.0-beta8 (D): the optional detector runs concurrently with OCR on the shared non-spinning ORT thread pool.
-        val iconsF = if (fv != null && com.kilon.agentvscreen.core.VScreenDetector.active())
+        val iconsF = if (!fields && fv != null && com.kilon.agentvscreen.core.VScreenDetector.active())
             snapPool.submit<List<Rect>?> { runCatching { com.kilon.agentvscreen.core.VScreenDetector.detectFrame(d.displayId, fv.first, fv.second)?.map { it.box } }.getOrNull() } else null
         var reused = false
         var problem: String? = null
         var fellBack: String? = null
         val items: List<VScreenOcr.Item>? = if (fv == null) null else {
-            VScreenPerception.readingFor(d.displayId, fv.first, fv.second)?.let { reused = true; it.items }
-                ?: runCatching { VScreenOcr.recognize(d.displayId, fv.first, fv.second, accurate = VScreenOcr.accurateEnabled()) }
+            // Result fields need the exact frame, even for a one-digit change below the page threshold.
+            (if (fields) null else VScreenPerception.readingFor(d.displayId, fv.first, fv.second))?.let { reused = true; it.items }
+                ?: runCatching { VScreenOcr.recognize(d.displayId, fv.first, fv.second, accurate = VScreenOcr.accurateEnabled(), exactFrame = fields) }
                     .getOrElse { t -> VScreenOcr.Result(emptyList(), d.displayId, fv.second, 0L, "${t.javaClass.simpleName}: ${t.message}") }
                     .also { r -> problem = r.error?.let { e -> VScreenOcr.downLine(e) }; fellBack = r.fallback }
                     .takeIf { it.error == null }?.let { r ->
-                        val a11yList = runCatching { a11yF.get(3, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList())
+                        // A picker preview or a single-field read is not a new general screen report.
+                        if (fields) return@let r.items
+                        val a11yList = readTree()
                         val a11yBoxes = HashMap<String, Rect>()
                         for (el in a11yList) if (!el.placeholder) a11yBoxes.putIfAbsent(VScreenOcr.norm(el.text), el.box)
                         VScreenPerception.offerReading(d.displayId, fv.first, fv.second, r, a11yList.map { it.label }, a11yBoxes, frameEpochMs)
                         r.items
                     }
         }
-        val raw = runCatching { a11yF.get(3, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList())
-        val act = runCatching { actF.get(3, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()
+        val raw = readTree()
+        val tasks = runCatching { tasksF.get(3, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()
+        val act = tasks?.let(VScreenShell::frontActivity)
         val after = d.latestWithVersion()
-        val mask = VScreenPerception.mask(d.displayId)
-        if (attempt == 0 && fv != null && after != null && after.second != fv.second && !samePicture(fv.first, after.first, mask)) { attempt++; continue }
-        if (fv != null && items != null && (after == null || after.second == fv.second || samePicture(fv.first, after.first, mask))) {
+        val mask = if (fields) null else VScreenPerception.mask(d.displayId)
+        if (attempt == 0 && fv != null && after != null && after.second != fv.second) {
+            val same = if (fields) com.kilon.agentvscreen.core.Change.identical(fv.first, after.first)
+                else samePicture(fv.first, after.first, mask)
+            if (!same) { attempt++; continue }
+        }
+        if (!fields && fv != null && items != null && (after == null || after.second == fv.second || samePicture(fv.first, after.first, mask))) {
             VScreenPerception.confirmLatest(d.displayId)
         }
         val stale = staleFrameNote(d.lastFrameAtMs, t0, SystemClock.elapsedRealtime(),
             com.kilon.agentvscreen.core.VScreenAwake.stateOf(d)?.let { it == android.view.Display.STATE_ON }, d.parked)
         val icons = iconsF?.let { f -> runCatching { f.get(3, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull() }
-        return Snap(fv?.first, fv?.second ?: -1L, items, mergeElements(d, raw, items?.let { VScreenPerception.still(it, mask) }, icons), act, reused, mask,
-            problem ?: VScreenOcr.downLine(null), fellBack, stale)
+        val visible = items?.let { VScreenPerception.still(it, mask) }
+        val baseElements = if (fields) fieldElements(d.height, raw, visible, act?.substringBefore('/')) else mergeElements(d, raw, visible, icons)
+        val elements = if (!fields && fv != null) {
+            val pkg = act?.substringBefore('/')
+            val saved = pkg?.let { com.kilon.agentvscreen.core.VScreenMap.icons(it) }.orEmpty()
+            if (saved.isEmpty()) baseElements else {
+                val matched = saved.mapNotNull { ic ->
+                    val tpl = com.kilon.agentvscreen.core.VScreenMap.iconBitmap(pkg!!, ic.name) ?: return@mapNotNull null
+                    val hit = try { com.kilon.agentvscreen.core.VScreenGame.matchIcon(tpl, ic.permille(), fv.first) } finally { tpl.recycle() }
+                    hit?.let { (box, _) ->
+                        El(0, "icon:${ic.name}", box, fromA11y = false, clickable = true, kind = ElKind.TEXT, hint = ic.note.ifBlank { null })
+                    }
+                }
+                if (matched.isEmpty()) baseElements else {
+                    val startN = (baseElements.maxOfOrNull { it.n } ?: 0) + 1
+                    baseElements + matched.mapIndexed { idx, el -> el.copy(n = startN + idx) }
+                }
+            }
+        } else baseElements
+        return Snap(fv?.first, fv?.second ?: -1L, items, elements, act, reused, mask,
+            problem ?: VScreenOcr.downLine(null), fellBack, stale, tasks?.size)
     }
 }
 
@@ -539,15 +616,15 @@ private val URLISH = Regex("^(https?://|[a-z][a-z0-9+.-]*://)|[?&][\\w%]+=")
 
 /** Words of an element: URL-encoded tracking strings become LINK (with their length), long ones are cut. */
 internal fun tidy(raw: String): Pair<ElKind, String> {
-    val t = raw.trim()
+    val t = ScreenText.clean(raw, maxLen = 0)
     if (PCT.findAll(t).count() >= 3 || (t.length > Report.MAX_ELEMENT_TEXT && !t.contains(' ') && URLISH.containsMatchIn(t))) return ElKind.LINK to t.length.toString()
     return ElKind.TEXT to (if (t.length > Report.MAX_ELEMENT_TEXT) t.take(Report.MAX_ELEMENT_TEXT) + "…" else t)
 }
 
 internal fun El.line(): String {
     val c = "(${box.centerX()},${box.centerY()})"
-    val lbl = label.let { if (it.length > Report.MAX_ELEMENT_TEXT) it.take(Report.MAX_ELEMENT_TEXT) + "…" else it }
-    return "#$n “$lbl” $c" + flags.let { if (it.isNotEmpty()) " $it" else "" }
+    val lbl = ScreenText.quote(label, Report.MAX_ELEMENT_TEXT)
+    return "#$n $lbl $c" + flags.let { if (it.isNotEmpty()) " $it" else "" }
 }
 // ── 这段时间 ──────────────────────────────────────────────────────────
 
@@ -560,18 +637,16 @@ internal fun sinceHeader(from: Long, to: Long, actionMs: Long, receivedAt: Long 
     val span = s(to - from)
     // 1.3: time is split by where it was spent. Before, everything that was not this segment's actions was called
     // "you thinking", including the phone building the last reply and the transfer of the reply and its picture.
-    if (receivedAt <= from || receivedAt > to) return if (actionMs > 0 && to - from > actionMs + 300) tr("上次返回到现在 $span（其中这段动作 ${s(actionMs)}）", "$span since the last reply (this segment's actions ${s(actionMs)})") else tr("这段 $span", "this segment $span")
+    if (receivedAt <= from || receivedAt > to) return if (actionMs > 0 && to - from > actionMs + 300) tr(S.vscreen_report_since_the_last_reply_this, span, s(actionMs)) else tr(S.vscreen_report_this_segment, span)
     val outside = receivedAt - from
     val here = to - receivedAt
-    return tr("上次返回到现在 $span：手机之外 ${s(outside)}（回复和图片在路上、你在看和思考），这条命令到手机后 ${s(here)}（其中动作和等待 ${s(actionMs)}）",
-        "$span since the last reply: ${s(outside)} outside the phone (the reply and picture in transit, you reading and thinking), ${s(here)} since this command reached the phone (actions and waits ${s(actionMs)})")
+    return tr(S.vscreen_report_since_the_last_reply_outside, span, s(outside), s(here), s(actionMs))
 }
 
 /** 1.3: what the phone spent on this reply, by part (ms), said at the end of 【做了什么】 and in data.timing. */
 internal class Timing(val received: Long, val actionMs: Long) {
     var lookMs = 0L; var trackMs = 0L; var pictureMs = 0L
-    fun line(total: Long): String = tr("手机端这条用了 ${sec(total)}：动作和等待 ${sec(actionMs)}，读屏 ${sec(lookMs)}，这段时间的录像 ${sec(trackMs)}，出图 ${sec(pictureMs)}",
-        "on the phone this took ${sec(total)}: actions and waits ${sec(actionMs)}, reading the screen ${sec(lookMs)}, the meanwhile track ${sec(trackMs)}, the picture ${sec(pictureMs)}")
+    fun line(total: Long): String = tr(S.vscreen_report_on_the_phone_this_took, sec(total), sec(actionMs), sec(lookMs), sec(trackMs), sec(pictureMs))
     fun json(total: Long) = org.json.JSONObject().put("phone_ms", total).put("action_ms", actionMs).put("look_ms", lookMs).put("track_ms", trackMs).put("picture_ms", pictureMs)
     private fun sec(ms: Long) = "${(maxOf(0L, ms) / 100) / 10.0}s"
 }
@@ -646,9 +721,9 @@ internal fun wordFactsFromReadings(rs: List<VScreenPerception.Reading>, @Suppres
     }
 
     val staticLines = ArrayList<String>()
-    if (appeared.isNotEmpty()) staticLines += tr("出现了：", "appeared: ") + list(appeared, Report.MAX_APPEARED)
-    if (gone.isNotEmpty()) staticLines += tr("不见了：", "disappeared: ") + list(gone, Report.MAX_GONE)
-    val betweenLines = if (between.isNotEmpty()) listOf(tr("中途出现过又消失：", "appeared and disappeared meanwhile: ") + list(between, Report.MAX_BETWEEN)) else emptyList()
+    if (appeared.isNotEmpty()) staticLines += tr(S.vscreen_report_appeared) + list(appeared, Report.MAX_APPEARED)
+    if (gone.isNotEmpty()) staticLines += tr(S.vscreen_report_disappeared) + list(gone, Report.MAX_GONE)
+    val betweenLines = if (between.isNotEmpty()) listOf(tr(S.vscreen_report_appeared_and_disappeared_meanwhile) + list(between, Report.MAX_BETWEEN)) else emptyList()
     return WordEvents(staticLines, betweenLines)
 }
 
@@ -671,11 +746,12 @@ internal fun formatSystemToasts(
     for (ev in events) {
         if (ev.packageName != vdPkg) continue
         if (ev.epochMs < fromMs || ev.epochMs > toMs) continue
-        val text = ev.text.trim().take(80)
+        val text = ScreenText.clean(ev.text, maxLen = 80)
         if (text.isEmpty() || !seen.add(text)) continue
         val ago = Report.ago(ev.epochMs, toMs)
-        val suffix = if (sameOnMain) tr("（可能来自主屏上的同一应用）", " (may be from the same app on the main screen)") else ""
-        out += tr("toast：$text（$ago）$suffix", "toast: $text ($ago)$suffix")
+        val suffix = if (sameOnMain) tr(S.vscreen_report_may_be_from_the_same) else ""
+        val quoted = ScreenText.quote(text, maxLen = 80)
+        out += tr(S.vscreen_report_toast, quoted, ago, suffix)
         if (out.size >= Report.MAX_TOASTS) break
     }
     return out
@@ -848,6 +924,7 @@ internal data class PicEvents(
     val changed: Boolean,
     val maxShare: Double = 0.0,
     val hasPopup: Boolean = false,
+    val popup: KeptRecall.Popup? = null,
 ) {
     val allLines: List<String> get() = listOfNotNull(maskLine) + detailLines
     val hasSignificantChange: Boolean get() = maxShare >= Loud.CHANGE_RATIO || hasPopup
@@ -863,7 +940,7 @@ internal fun pictureEvents(
 ): PicEvents {
     // 1.3: an area that keeps playing (video, carousel) is said once and left out of the changes below.
     val mask = maskOverride ?: VScreenPerception.mask(d.displayId)
-    val maskLine = mask?.let { tr("一直在动的区域（视频、轮播或动画，里面的字不列出，稳定判断不算它）：${it.line(true)}", "areas that keep moving (video, carousel or animation; their words are not listed, settling ignores them): ${it.line(false)}") }
+    val maskLine = mask?.let { tr(S.vscreen_report_areas_that_keep_moving_video, it.line(true), it.line(false)) }
     val frames = VScreenRecorder.frames(d.displayId, from, to)
     if (frames.isEmpty()) return PicEvents(maskLine, emptyList(), 0, false, maxShare = 0.0, hasPopup = false)
     val base = VScreenRecorder.frameAt(d.displayId, from)
@@ -891,6 +968,7 @@ internal fun pictureEvents(
         val firstLast = analysis.firstLast
         val readings = VScreenPerception.readings(d.displayId, from, to)
         val priorWords = readings.firstOrNull()?.words?.map { VScreenOcr.norm(it) }?.toSet().orEmpty()
+        var popup: KeptRecall.Popup? = null
         fun popupWords(sp: PicSpan): String {
             val box = sp.popupArea ?: return ""
             val found = LinkedHashSet<String>()
@@ -901,13 +979,16 @@ internal fun pictureEvents(
                     if (k in priorWords) continue
                     val wb = r.boxes[k] ?: continue
                     if (box.contains(wb.centerX(), wb.centerY())) {
-                        found += w.take(20)
+                        found += ScreenText.quote(w, maxLen = 20)
                         if (found.size >= 3) break
                     }
                 }
                 if (found.size >= 3) break
             }
-            return if (found.isEmpty()) "" else tr("：", ": ") + found.joinToString(" / ")
+            if (found.isEmpty()) { popup = null; return "" }
+            val popupSig = "${box.centerX() / 64}:${box.centerY() / 64}:${found.take(2).hashCode()}"
+            popup = KeptRecall.Popup(box, popupSig)
+            return tr(S.agent_guide_colon) + found.joinToString(" / ")
         }
 
         // 3.6: keep at most MAX_PIC_SPANS (3) spans (prioritizing popups, then size*duration), chronological order.
@@ -919,18 +1000,18 @@ internal fun pictureEvents(
         val detailLines = ArrayList<String>()
         for (sp in shown) {
             if (sp.popupArea != null) {
-                detailLines += "${Report.ago(sp.start, to)} ${tr("弹出", "popup")} [${Report.box(sp.popupArea!!)}]${popupWords(sp)}"
+                detailLines += "${Report.ago(sp.start, to)} ${tr(S.vscreen_report_popup)} [${Report.box(sp.popupArea!!)}]${popupWords(sp)}"
             } else {
                 val dur = ((sp.end - sp.start) / 100) / 10.0
-                detailLines += "${Report.ago(sp.start, to)} ${tr("变化", "changed")} [${Report.box(sp.area)}] ${(sp.share * 100).roundToInt()}% (${dur}s)"
+                detailLines += "${Report.ago(sp.start, to)} ${tr(S.vscreen_report_changed)} [${Report.box(sp.area)}] ${(sp.share * 100).roundToInt()}% (${dur}s)"
             }
         }
         if (spans.size > shown.size) {
-            detailLines += tr("另有 ${spans.size - shown.size} 段较小的变化", "plus ${spans.size - shown.size} smaller changes")
+            detailLines += tr(S.vscreen_report_plus_smaller_changes, spans.size - shown.size)
         }
         firstLast?.let { (share, bb) ->
-            detailLines += if (share < Report.MIN_SPAN_SHARE) tr("开头和现在的画面一样（中间动过又回去了）", "the start and now look the same (it moved and came back)")
-            else tr("开头和现在相比：${(share * 100).roundToInt()}% 的格子不同", "start vs now: ${(share * 100).roundToInt()}% of cells differ") + (bb?.let { " [${Report.box(it)}]" } ?: "")
+            detailLines += if (share < Report.MIN_SPAN_SHARE) tr(S.vscreen_report_the_start_and_now_look)
+            else tr(S.vscreen_report_start_vs_now_of_cells, (share * 100).roundToInt()) + (bb?.let { " [${Report.box(it)}]" } ?: "")
         }
         return PicEvents(
             maskLine = maskLine,
@@ -939,6 +1020,7 @@ internal fun pictureEvents(
             changed = firstLast?.let { it.first >= Report.MIN_SPAN_SHARE } ?: true,
             maxShare = analysis.maxShare,
             hasPopup = analysis.hasPopup,
+            popup = popup,
         )
     } finally { pics.forEach { it.second.recycle() } }
 }
@@ -965,8 +1047,8 @@ internal fun pictureFacts(d: VScreenDisplay, from: Long, to: Long): Pair<List<St
     pictureEvents(d, from, to).let { it.allLines to it.changed }
 
 private fun list(ws: List<String>, max: Int): String =
-    if (I18n.en) ws.take(max).joinToString(", ") { "\"${it.take(30)}\"" } + (if (ws.size > max) " and more, ${ws.size} in all" else "")
-    else ws.take(max).joinToString("、") { "“${it.take(30)}”" } + if (ws.size > max) " 等 ${ws.size} 处" else ""
+    if (I18n.en) ws.take(max).joinToString(", ") { ScreenText.quote(it, maxLen = 30) } + (if (ws.size > max) " and more, ${ws.size} in all" else "")
+    else ws.take(max).joinToString("、") { ScreenText.quote(it, maxLen = 30) } + if (ws.size > max) " 等 ${ws.size} 处" else ""
 
 // ── the picture ──────────────────────────────────────────────────────
 
@@ -1009,13 +1091,13 @@ internal fun VScreenOffloadHandler.picture(
     val tick = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 15f; color = Color.rgb(30, 30, 160) }
     val line = Paint().apply { color = Color.rgb(30, 30, 160); strokeWidth = 1f }
     val faint = Paint().apply { color = Color.argb(70, 30, 30, 160); strokeWidth = 1f }
-    c.drawText(if (marks) tr("现在（边上是副屏坐标）", "Now (screen coordinates on the edges)") else tr("现在", "Now"), margin.toFloat(), 20f, head)
+    c.drawText(if (marks) tr(S.vscreen_report_now_screen_coordinates_on_the) else tr(S.app_now), margin.toFloat(), 20f, head)
     val ox = margin; val oy = title + margin
     c.drawBitmap(frame, null, Rect(ox, oy, ox + nw, oy + nh), Paint(Paint.FILTER_BITMAP_FLAG))
     if (marks) drawRuler(c, d, ox, oy, nw, nh, k, tick, line, faint)
     if (cells.isNotEmpty() && since != null) {
         val sx = if (landscape) 0 else nowW; val sy = if (landscape) nowH else 0
-        c.drawText(tr("这段时间（${Report.ago(since.from, since.to)} 到现在；圈=动作的位置，画在动作前那张上）", "Meanwhile (${Report.ago(since.from, since.to)} to now; ring = where an action touched, on the frame before it)"), (sx + pad).toFloat(), (sy + 20).toFloat(), head)
+        c.drawText(tr(S.vscreen_report_meanwhile_to_now_ring_where, Report.ago(since.from, since.to)), (sx + pad).toFloat(), (sy + 20).toFloat(), head)
         drawCells(c, sx, sy + title, cells, cols, cw, ch, fw, fh, since.to)
     }
     cells.forEach { it.bmp.recycle() }
@@ -1082,7 +1164,7 @@ internal fun VScreenOffloadHandler.pictureRegions(
     val coordBg = Paint().apply { color = Color.argb(215, 255, 255, 255); style = Paint.Style.FILL }
     val coordTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 15f; color = Color.rgb(20, 20, 140); isFakeBoldText = true }
 
-    c.drawText(tr("全屏缩略图", "Full thumb"), pad.toFloat(), 18f, head)
+    c.drawText(tr(S.vscreen_report_full_thumb), pad.toFloat(), 18f, head)
     val tx = pad; val ty = titleH + pad
     c.drawBitmap(frame, null, Rect(tx, ty, tx + tw, ty + th), Paint(Paint.FILTER_BITMAP_FLAG))
     c.drawRect(tx.toFloat(), ty.toFloat(), (tx + tw).toFloat(), (ty + th).toFloat(), border)
@@ -1096,7 +1178,7 @@ internal fun VScreenOffloadHandler.pictureRegions(
 
     if (crops.isNotEmpty()) {
         val rx = leftW + pad
-        c.drawText(tr("变化区域（副屏坐标）", "Changed regions (screen coords)"), rx.toFloat(), 18f, head)
+        c.drawText(tr(S.vscreen_report_changed_regions_screen_coords), rx.toFloat(), 18f, head)
         var cy = titleH + pad
         for (item in crops) {
             val dst = Rect(rx, cy, rx + item.dw, cy + item.dh)
@@ -1115,7 +1197,7 @@ internal fun VScreenOffloadHandler.pictureRegions(
     }
 
     if (cells.isNotEmpty() && since != null) {
-        c.drawText(tr("这段时间（${Report.ago(since.from, since.to)} 到现在）", "Meanwhile (${Report.ago(since.from, since.to)} to now)"), pad.toFloat(), (mainH + 18).toFloat(), head)
+        c.drawText(tr(S.vscreen_report_meanwhile_to_now, Report.ago(since.from, since.to)), pad.toFloat(), (mainH + 18).toFloat(), head)
         drawCells(c, 0, mainH + titleH, cells, cols, cw, ch, fw, fh, since.to)
     }
     cells.forEach { it.bmp.recycle() }
@@ -1150,10 +1232,7 @@ internal fun VScreenOffloadHandler.savePic(sid: String, bmp: Bitmap, tag: String
 // ── 3.3 short reply & 3.7 reply budget (pure, unit-tested) ───────────
 
 /** 2.0.0-beta3 (3.11): fixed single-line escape hatch footer appended to every short reply (<= 30 tokens). */
-internal fun quietEscapeLine(): String = tr(
-    "要完整内容：act --full；要看图：look；要回看这段：look --last",
-    "Full reply: act --full; picture: look; replay: look --last",
-)
+internal fun quietEscapeLine(): String = tr(S.vscreen_report_full_reply_act_full_picture)
 
 /** 2.0.0-beta16 (Item 3): short reply text together with the exact current elements shown in it. */
 internal data class ShortReply(val text: String, val shown: List<El>)
@@ -1199,26 +1278,24 @@ internal fun formatShortReplyWithShown(
     }
     val stepCount = exec.size
     val totalSec = "${(maxOf(0L, totalMs) / 100) / 10.0}s"
-    val pageTag = "P${card.id} ${card.title}".trim()
+    val safeTitle = ScreenText.clean(card.title, maxLen = 24)
+    val pageTag = "P${card.id}"
     val timeHint = timeHintPart(sinceLastMs)
     sb.append(
-        tr(
-            "✓ 第 $turn 轮$timeHint · $pageTag · $stepCount 步都符合预期 · $totalSec",
-            "✓ Turn $turn$timeHint · $pageTag · ${com.kilon.agentvscreen.steps(stepCount)} as expected · $totalSec",
-        )
+        tr(S.vscreen_report_turn_as_expected, turn, timeHint, pageTag, stepCount, totalSec, com.kilon.agentvscreen.steps(stepCount))
     ).append('\n')
 
     val shownSteps = if (exec.size > Report.MAX_QUIET_STEPS_FULL) {
         val hidden = exec.size - Report.QUIET_TAIL_STEPS
-        sb.append(tr("前 $hidden 步均符合预期", "First $hidden steps all as expected")).append('\n')
+        sb.append(tr(S.vscreen_report_first_steps_all_as_expected, hidden)).append('\n')
         exec.takeLast(Report.QUIET_TAIL_STEPS)
     } else exec
 
     for (s in shownSteps) {
         val clean = s.step.substringBefore(" until ").trim()
-        val cond = s.waitedFor ?: if (s.typeVerified) tr("已输入", "typed") else "ok"
+        val cond = s.waitedFor ?: if (s.typeVerified) tr(S.vscreen_report_typed) else "ok"
         val waitSec = "${(maxOf(0L, s.waitMs ?: 0L) / 100) / 10.0}s"
-        val startNote = if (s.alreadyAtStart && !s.fact.isNullOrBlank()) tr("（${s.fact}）", " (${s.fact})") else ""
+        val startNote = if (s.alreadyAtStart && !s.fact.isNullOrBlank()) tr(S.public_guide_text, s.fact) else ""
         sb.append("${s.n} $clean → $cond ✓ $waitSec$startNote").append('\n')
     }
     for (rf in rulesFired) {
@@ -1229,45 +1306,39 @@ internal fun formatShortReplyWithShown(
     if (!card.isNew) {
         val modPart = if (diff.modified.isNotEmpty()) " ~${diff.modified.size}" else ""
         sb.append(
-            tr(
-                "现在 P${card.id}：和第 ${card.prevSeenTurn} 轮相比 +${diff.added.size} −${diff.removed.size}$modPart，其余 ${diff.unchanged.size} 个不变",
-                "Now P${card.id}: vs turn ${card.prevSeenTurn} +${diff.added.size} −${diff.removed.size}$modPart, ${diff.unchanged.size} unchanged",
-            )
-        ).append('\n')
-    } else {
-        sb.append(
-            tr(
-                "现在 P${card.id} ${card.title}（新页面，共 ${els.size} 个元素）",
-                "Now P${card.id} ${card.title} (new page, ${els.size} elements)",
-            )
+            tr(S.vscreen_report_now_p_vs_turn_unchanged, card.id, card.prevSeenTurn, diff.added.size, diff.removed.size, modPart, diff.unchanged.size)
         ).append('\n')
     }
 
     val diffEntries = ArrayList<Pair<String, El?>>()
     for (e in diff.added) {
-        val lbl = e.label.let { if (it.length > Report.MAX_ELEMENT_TEXT) it.take(Report.MAX_ELEMENT_TEXT) + "…" else it }
+        val lbl = ScreenText.quote(e.label, Report.MAX_ELEMENT_TEXT)
         diffEntries += ("+ #${e.n} $lbl [${Report.box(e.box)}]") to e
     }
     for (e in diff.removed) {
-        val lbl = e.label.let { if (it.length > Report.MAX_ELEMENT_TEXT) it.take(Report.MAX_ELEMENT_TEXT) + "…" else it }
+        val lbl = ScreenText.quote(e.label, Report.MAX_ELEMENT_TEXT)
         diffEntries += ("- #${e.n} $lbl [${Report.box(e.box)}]") to null
     }
     for ((old, now) in diff.modified) {
-        val oLbl = old.label.take(20)
-        val nLbl = now.label.let { if (it.length > Report.MAX_ELEMENT_TEXT) it.take(Report.MAX_ELEMENT_TEXT) + "…" else it }
+        val oLbl = ScreenText.quote(old.label, maxLen = 20)
+        val nLbl = ScreenText.quote(now.label, Report.MAX_ELEMENT_TEXT)
         diffEntries += ("~ #${now.n} $oLbl → $nLbl [${Report.box(now.box)}]") to now
     }
     val keptEntries = diffEntries.take(Report.MAX_QUIET_DIFF)
-    keptEntries.forEach { sb.append(it.first).append('\n') }
+    ScreenText.fence(buildList {
+        if (card.isNew) add(tr(S.vscreen_report_now_p_new_page_elements, card.id, safeTitle, els.size))
+        else if (keptEntries.isNotEmpty() && safeTitle.isNotEmpty()) add("$pageTag $safeTitle")
+        keptEntries.forEach { add(it.first) }
+    }).forEach { sb.appendLine(it) }
     val shown = keptEntries.mapNotNull { it.second }
     if (diffEntries.size > Report.MAX_QUIET_DIFF) {
         val extra = diffEntries.size - Report.MAX_QUIET_DIFF
-        sb.append(tr("另有 $extra 处变化，act 不带步骤可看全部", "$extra more changes; act with no steps lists all")).append('\n')
+        sb.append(tr(S.vscreen_report_more_changes_act_with_no, extra)).append('\n')
     }
 
     if (!notes.isEmpty) {
         sb.append(Blocks.notes).append('\n')
-        notes.list.forEach { sb.append("- ").append(it.line()).append('\n') }
+        notes.list.forEach { sb.append("- ").append(it.fencedLine()).append('\n') }
     }
     sb.append(quietEscapeLine()).append('\n')
     return ShortReply(sb.toString(), shown)
@@ -1320,21 +1391,27 @@ internal fun applyReplyBudget(parts: FullReplyParts, budgetTokens: Int = Report.
         sb.append('\n').append(Blocks.meanwhile).append('\n')
         sb.append(parts.meanwhileHeader).append('\n')
         parts.maskLine?.let { sb.append(it).append('\n') }
-        val bodyCount = parts.wordStaticLines.size + bet.size + pics.size
-        parts.wordStaticLines.forEach { sb.append(it).append('\n') }
-        bet.forEach { sb.append(it).append('\n') }
-        pics.forEach { sb.append(it).append('\n') }
-        if (bodyCount == 0 && parts.maskLine == null) {
-            sb.append(tr("文字和画面都没有明显变化（光标、细小动画这类小变动不算）", "no clear change in text or picture (cursors and tiny animations don't count)")).append('\n')
+        val screenMeanwhile = parts.wordStaticLines + bet + pics
+        if (screenMeanwhile.isNotEmpty()) {
+            sb.append(ScreenText.FENCE_OPEN).append('\n')
+            screenMeanwhile.forEach { sb.append(it).append('\n') }
+            sb.append(ScreenText.FENCE_CLOSE).append('\n')
+        }
+        if (screenMeanwhile.isEmpty() && parts.maskLine == null) {
+            sb.append(tr(S.vscreen_report_no_clear_change_in_text)).append('\n')
         }
         parts.sheetNoteLine?.let { sb.append(it).append('\n') }
         sb.append('\n').append(parts.nowHeader).append('\n')
-        if (includeElements) parts.elementLines.forEach { sb.append(it).append('\n') }
+        if (includeElements && parts.elementLines.isNotEmpty()) {
+            sb.append(ScreenText.FENCE_OPEN).append('\n')
+            parts.elementLines.forEach { sb.append(it).append('\n') }
+            sb.append(ScreenText.FENCE_CLOSE).append('\n')
+        }
         sb.append('\n').append(Blocks.notes).append('\n')
-        if (parts.notesLines.isEmpty()) sb.append(tr("无\n", "none\n"))
+        if (parts.notesLines.isEmpty()) sb.append(tr(S.vscreen_report_none))
         else parts.notesLines.forEach { sb.append("- ").append(it).append('\n') }
         if (omitted > 0) {
-            sb.append(tr("省略了 $omitted 行，look --last 可回看", "$omitted lines omitted; look --last to replay")).append('\n')
+            sb.append(tr(S.vscreen_report_lines_omitted_look_last_to, omitted)).append('\n')
         }
         return sb.toString()
     }
@@ -1356,7 +1433,7 @@ internal fun applyReplyBudget(parts: FullReplyParts, budgetTokens: Int = Report.
     if (over(curBetween, curPics, curTiming, omitted) && curPics.isNotEmpty()) {
         val count = maxOf(1, parts.picChangeCount)
         omitted += maxOf(1, curPics.size)
-        curPics = listOf(tr("画面变过 $count 次", "screen changed $count times"))
+        curPics = listOf(tr(S.vscreen_report_screen_changed_times, count))
     }
     // ③ Drop timing breakdown line last.
     if (over(curBetween, curPics, curTiming, omitted) && curTiming != null) {
@@ -1390,6 +1467,7 @@ internal fun VScreenOffloadHandler.fourBlocks(
     outcome: String = "done",
     stoppedAt: String? = null,
     actLoud: ActLoudCtx? = null,
+    segmentStartMonoAt: Long = Clock.monoMs(),
 ): NativeOffloadResult {
     // Whoever is handed 【现在】 has seen the current page: that is the re-read a takeover or restart asks for.
     BackgroundOperation.acknowledgeReread(sid)
@@ -1399,6 +1477,7 @@ internal fun VScreenOffloadHandler.fourBlocks(
     val from = actLoud?.replayWindow?.get(0)
         ?: if (last != null && now0 - last <= VScreenRecorder.KEEP_MS && last <= segmentStart) last else segmentStart
     val received = Call.current()?.receivedAt ?: segmentStart
+    val receivedMonoAt = Call.current()?.receivedMonoAt ?: segmentStartMonoAt
     val sinceLastMs = last?.let { received - it }?.takeIf { it in 0L..Report.TIME_HINT_MAX_MS }
     val timeHint = timeHintPart(sinceLastMs)
     var totalActionMs = actionMs
@@ -1415,15 +1494,15 @@ internal fun VScreenOffloadHandler.fourBlocks(
     // The screen is gone (privileged connection lost): say so instead of describing an empty screen.
     connectionLost(d)?.let { lost ->
         notes.add("CONNECTION_LOST", lost)
-        val total = System.currentTimeMillis() - received
+        val total = Clock.monoMs() - receivedMonoAt
         val timing = Timing(received, totalActionMs)
         val sb = StringBuilder()
-        sb.append(tr("第 $turn 轮$timeHint", "Turn $turn$timeHint")).append('\n')
+        sb.append(tr(S.vscreen_report_turn, turn, timeHint)).append('\n')
         sb.append(Blocks.done + "\n"); lines.forEach { sb.append(it).append('\n') }
         sb.append(timing.line(total)).append('\n')
-        sb.append("\n" + Blocks.meanwhile + "\n" + tr("（副屏已不存在，没有录屏）", "(the screen no longer exists, no recording)") + "\n\n" + Blocks.now + "\n" + tr("（没有副屏）", "(no screen)") + "\n")
+        sb.append("\n" + Blocks.meanwhile + "\n" + tr(S.vscreen_report_the_screen_no_longer_exists) + "\n\n" + Blocks.now + "\n" + tr(S.vscreen_report_no_screen) + "\n")
         sb.append("\n" + Blocks.notes + "\n")
-        notes.list.forEach { sb.append("- ").append(it.line()).append('\n') }
+        notes.list.forEach { sb.append("- ").append(it.fencedLine()).append('\n') }
         val returnedAt = recordReturned(null, -1L, null, if (actLoud != null) false else null, from)
         val data = org.json.JSONObject()
             .put("screen", org.json.JSONObject.NULL)
@@ -1450,12 +1529,16 @@ internal fun VScreenOffloadHandler.fourBlocks(
     val lookMs0 = SystemClock.elapsedRealtime() - snapAt
 
     fun attachSnapNotes(s: Snap) {
-        if (s.activity == null) notes.add("NO_APP", tr("副屏上没有应用（副屏没有桌面，back 回不到桌面）：launch <应用名> 打开一个", "No app on the screen (the screen has no launcher; back can't reach one): open one with launch <app name>"))
+        notes.addTaskNote(s.taskCount)
         com.kilon.agentvscreen.core.VScreenOwnership.takeNotes(sid).forEach { notes += it }
         com.kilon.agentvscreen.core.VScreenDownscale.takeNote(d.displayId)?.let { notes += it }
         s.ocrProblem?.let { notes.add("OCR_DOWN", it) } ?: s.ocrFallback?.let { notes += it }
         s.staleNote?.let { notes += it }
-        VScreenPerception.blankFor(d.displayId)?.let { ms -> notes += tr("画面已连续 ${(ms / 100) / 10.0} 秒是一整片纯色（黑屏/白屏）", "The picture has been one solid color for ${(ms / 100) / 10.0} s (black / white screen)") }
+        VScreenPerception.blankFor(d.displayId)?.let { ms ->
+            notes += tr(S.vscreen_report_the_picture_has_been_one, (ms / 100) / 10.0) +
+                // 2.0.4-beta7: the usual reason behind a black picture over a readable page.
+                (if (VScreenPerception.secureShown(d.displayId)) tr(S.vscreen_report_the_page_forbids_screenshots) else "")
+        }
     }
     attachSnapNotes(snap)
 
@@ -1494,11 +1577,12 @@ internal fun VScreenOffloadHandler.fourBlocks(
         if (pre.isEmpty()) {
             // 3.2 & 3.13: observe until AFTER_MS = 800ms after last expectation met, only when all other reasons are false.
             val tAfter = SystemClock.elapsedRealtime()
-            val remainMs = (actLoud.afterStartMs + Loud.AFTER_MS - System.currentTimeMillis()).coerceAtLeast(0L)
-            val deadline = tAfter + remainMs
-            while (SystemClock.elapsedRealtime() < deadline) {
+            val wait = Clock.Wait((actLoud.afterStartMonoAt + Loud.AFTER_MS - Clock.monoMs()).coerceAtLeast(0L))
+            while (true) {
+                val left = wait.remainingMs(100)
+                if (left == 0L) break
                 if (Call.current()?.cancelled == true || connectionLost(d) != null) break
-                Thread.sleep(minOf(100L, (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(1L)))
+                Thread.sleep(left)
             }
             totalActionMs += SystemClock.elapsedRealtime() - tAfter
             d.awaitFrameAfter(SystemClock.elapsedRealtime() - 50L, 100L)
@@ -1561,21 +1645,28 @@ internal fun VScreenOffloadHandler.fourBlocks(
         }
     }
 
-    // 5.3: track consecutive BEFORE full replies across BOTH quiet (resets streak) and full paths.
-    val showBeforeHint = if (actLoud != null) {
-        Loud.recordBeforeAndShouldHint(sid, reasons, ActHold.sdkIntFn(), actLoud.usedHold)
-    } else false
-
     val ruleLines = actLoud?.rulesFired?.map { it.line(now) }.orEmpty()
     val doneWithRules = if (ruleLines.isEmpty()) lines else lines + ruleLines
 
     val timing = Timing(received, totalActionMs).also { it.lookMs = lookMs0 + extraLookMs }
     val ok = outcome == "done" || outcome == "stopped"
     val code = if (ok) "OK" else notes.firstBlocking() ?: "STEP_MISSED"
+    val appPkg = snap.activity?.substringBefore('/')
+
+    // What was kept for this app / page, brought up when it can be used (entering, a lesson's start, stuck).
+    val kept = if (appPkg != null && appPkg != context.packageName) runCatching {
+        val words = snap.els
+        KeptRecall.lines(sid, appPkg, snap.activity, { w -> val p = TextPat(w); words.any { p.hit(it.text) } }, failed = !ok, map = VScreenMap.load(appPkg))
+    }.getOrNull().orEmpty() else emptyList()
+    kept.forEach { notes += it }
+    val hint = actLoud?.let {
+        KeptRecall.actHint(sid, appPkg, d.displayId, it, steps, outcome, reasons, notes, recalled = kept.isNotEmpty())
+    }
+    if (hint != null) notes += hint
 
     // ── Quiet short reply path (act only, loudReasons empty) ──
     if (actLoud != null && reasons.isEmpty()) {
-        val total = System.currentTimeMillis() - received
+        val total = Clock.monoMs() - receivedMonoAt
         val shortReply = formatShortReplyWithShown(
             turn, card, steps, total, els, notes,
             sinceLastMs = sinceLastMs,
@@ -1583,10 +1674,10 @@ internal fun VScreenOffloadHandler.fourBlocks(
             nowMs = now,
         )
         val shortText = if (holdFooter != null) shortReply.text + holdFooter + "\n" else shortReply.text
-        val returnedAt = recordReturned(snap.frame, snap.version, snap.activity?.substringBefore('/'), quiet = true, windowFrom = from)
+        val returnedAt = recordReturned(snap.frame, snap.version, appPkg, quiet = true, windowFrom = from)
         val screen = putScreenElements(
             org.json.JSONObject()
-                .put("app", snap.activity?.substringBefore('/') ?: org.json.JSONObject.NULL)
+                .put("app", appPkg ?: org.json.JSONObject.NULL)
                 .put("activity", snap.activity ?: org.json.JSONObject.NULL)
                 .put("width", d.width).put("height", d.height)
                 .put("generation", d.generation)
@@ -1618,25 +1709,16 @@ internal fun VScreenOffloadHandler.fourBlocks(
     }
 
     // ── Full reply path (loud act, launch, handoff) ──
-    if (showBeforeHint) {
-        notes += tr(
-            "你思考时画面一直在变：可以加 --hold 让应用在两轮之间暂停，或用 --on 让手机当场处理",
-            "The screen kept changing while you thought: add --hold to pause the app between turns, or --on to handle it on the spot",
-        )
-    }
     // 3.8: NO_EXPECT coaching hint (only when NO_EXPECT is the sole reason, at most once every 10 turns per sid).
-    if (actLoud != null && reasons == listOf(Loud.NO_EXPECT) && actLoud.firstNoExpectStep != null && Loud.allowNoExpectHint(sid, turn)) {
+    if (hint == null && kept.isEmpty() && actLoud != null && reasons == listOf(Loud.NO_EXPECT) && actLoud.firstNoExpectStep != null && Loud.allowNoExpectHint(sid, turn)) {
         val stN = actLoud.firstNoExpectStep
-        notes += tr(
-            "第 $stN 步没写 until，所以给了完整回复。写上你期待看到什么，符合时只回一小段",
-            "Step $stN has no until, so a full reply was returned. Add what you expect to see for a short reply when it matches",
-        )
+        notes += tr(S.vscreen_report_step_has_no_until_so, stN)
     }
 
     val tTrack = SystemClock.elapsedRealtime()
     val picF = REPORT_POOL.submit<PicEvents>(com.kilon.agentvscreen.I18n.carry {
         runCatching { pictureEvents(d, from, now, actLoud?.firstActionMask) }.getOrElse {
-            PicEvents(null, listOf(tr("（读不到录屏：${it.message}）", "(recording unreadable: ${it.message})")), 0, false)
+            PicEvents(null, listOf(tr(S.vscreen_report_recording_unreadable, it.message)), 0, false)
         }
     })
     // 4.4: full reply for any drag uses a fixed 4-cell strip (before down, drag midpoint, before release, 350ms after release).
@@ -1655,6 +1737,7 @@ internal fun VScreenOffloadHandler.fourBlocks(
     }
 
     val picEv = runCatching { picF.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(PicEvents(null, emptyList(), 0, false))
+    if (actLoud?.replayWindow == null) KeptRecall.sawPopup(sid, appPkg, d.displayId, picEv.popup)
     val picked = cellsF?.let { runCatching { it.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(Picked(emptyList(), 0, 0, 0)) }
         ?: Picked(emptyList(), 0, 0, 0)
     val cells = picked.cells
@@ -1669,15 +1752,12 @@ internal fun VScreenOffloadHandler.fourBlocks(
     val wordStaticWithToasts = wordEv.staticLines + toastLines
     val sinceHead = sinceHeader(from, now, totalActionMs, received)
     val sheetNote = when {
-        isDragStrip -> tr(
-            "拖动拼图 ${shownCells.size} 格：按下前、滑动中点、松手前、松手后 350ms",
-            "Drag strip (${shownCells.size} frames): before down, drag midpoint, before release, 350ms after release",
-        )
+        isDragStrip -> tr(S.vscreen_report_drag_strip_frames_before_down, shownCells.size)
         sheet -> {
             val before = shownCells.count { it.marks.isNotEmpty() }
-            tr("拼图 ${shownCells.size} 张：${before} 张是动作之前（圈和编号是点的位置，拖动是线），其余是开头和动作之后的结果，每张下面写着是哪一种", "Sheet of ${shownCells.size}: $before before actions (ring and number where it touched, a line for a drag), the others the start and what actions led to; each says which under it") +
-                (if (picked.leftOut > 0) tr("；前 ${picked.leftOut} 个动作没放进来", "; the first ${picked.leftOut} actions are not in it") else "") +
-                tr("。要更密、更长或别的时间段：vscreen look --last", ". Denser, longer or another stretch: vscreen look --last")
+            tr(S.vscreen_report_sheet_of_before_actions_ring, shownCells.size, before) +
+                (if (picked.leftOut > 0) tr(S.vscreen_report_the_first_actions_are_not, picked.leftOut) else "") +
+                tr(S.vscreen_report_denser_longer_or_another_stretch)
         }
         else -> null
     }
@@ -1687,7 +1767,7 @@ internal fun VScreenOffloadHandler.fourBlocks(
         addAll(wordStaticWithToasts)
         addAll(wordEv.betweenLines)
         addAll(picEv.detailLines)
-        if (size == 1) add(tr("文字和画面都没有明显变化（光标、细小动画这类小变动不算）", "no clear change in text or picture (cursors and tiny animations don't count)"))
+        if (size == 1) add(tr(S.vscreen_report_no_clear_change_in_text))
         sheetNote?.let { add(it) }
     }
     val since = Since(allSinceLines, sheet, from, now)
@@ -1753,11 +1833,12 @@ internal fun VScreenOffloadHandler.fourBlocks(
     val elemLimit = if (fullList) Report.MAX_ELEMENTS else Report.ACT_ELEMENTS
     val (nowHeader, elemLines, shown) = buildNowSection(d, snap, card, els, fullList, elemLimit, pic, sheet, usedRegionPic)
 
-    val total = System.currentTimeMillis() - received
-    val pageTag = "P${card.id} ${card.title}".trim()
+    val total = Clock.monoMs() - receivedMonoAt
+    val safePageTitle = ScreenText.clean(card.title, maxLen = 24)
+    val pageTag = "P${card.id} $safePageTitle".trim()
     val baseFull = applyReplyBudget(
         FullReplyParts(
-            header = tr("第 $turn 轮$timeHint · $pageTag", "Turn $turn$timeHint · $pageTag"),
+            header = tr(S.vscreen_report_turn_2, turn, timeHint, pageTag),
             doneLines = doneWithRules,
             timingLine = timing.line(total),
             meanwhileHeader = sinceHead,
@@ -1769,15 +1850,15 @@ internal fun VScreenOffloadHandler.fourBlocks(
             sheetNoteLine = sheetNote,
             nowHeader = nowHeader,
             elementLines = elemLines,
-            notesLines = notes.list.map { it.line() },
+            notesLines = notes.list.map { it.fencedLine() },
         )
     )
     val fullText = if (holdFooter != null) baseFull + holdFooter + "\n" else baseFull
 
-    val returnedAt = recordReturned(snap.frame, snap.version, snap.activity?.substringBefore('/'), quiet = if (actLoud != null) false else null, windowFrom = from)
+    val returnedAt = recordReturned(snap.frame, snap.version, appPkg, quiet = if (actLoud != null) false else null, windowFrom = from)
     val screen = putScreenElements(
         org.json.JSONObject()
-            .put("app", snap.activity?.substringBefore('/') ?: org.json.JSONObject.NULL)
+            .put("app", appPkg ?: org.json.JSONObject.NULL)
             .put("activity", snap.activity ?: org.json.JSONObject.NULL)
             .put("width", d.width).put("height", d.height)
             .put("generation", d.generation)
@@ -1876,29 +1957,29 @@ private fun buildNowSection(
     hasSheet: Boolean,
     usedRegionPic: Boolean,
 ): Triple<String, List<String>, Set<El>> {
+    val safeTitle = ScreenText.clean(card.title, maxLen = 24)
+    val safeAct = snap.activity?.let { ScreenText.clean(it, maxLen = 80) }
+        ?: if (snap.taskCount == 0) tr(S.vscreen_report_no_app_on_the_screen_2) else "?"
     val picSuffix = if (pic != null) {
         val desc = when {
-            usedRegionPic && hasSheet -> tr("（左缩略图、右变化区域，下方是拼图）", " (left thumb, right changed regions, sheet below)")
-            usedRegionPic -> tr("（左全屏缩略图，右变化区域裁图）", " (left full thumb, right changed region crops)")
-            hasSheet -> tr("（左/上是现在，旁边是这段时间的拼图）", " (left / top is now, next to it the strip of meanwhile)")
+            usedRegionPic && hasSheet -> tr(S.vscreen_report_left_thumb_right_changed_regions)
+            usedRegionPic -> tr(S.vscreen_report_left_full_thumb_right_changed)
+            hasSheet -> tr(S.vscreen_report_left_top_is_now_next)
             else -> ""
         }
-        tr("  图 ", "  picture ") + pic + desc
+        tr(S.vscreen_report_picture) + pic + desc
     } else ""
 
     if (els.isEmpty()) {
-        val header = "${Blocks.now} P${card.id} ${card.title}  ${snap.activity ?: tr("（副屏上没有应用）", "(no app on the screen)")}${tr("  副屏 ", "  screen ")}${d.width}x${d.height}$picSuffix"
-        val emptyLine = if (snap.items == null) tr("（没读到文字：OCR 没有结果）", "(no text read: OCR returned nothing)")
-        else tr("（画面上没有可读的文字或控件：看图）", "(no readable text or widgets on the screen: look at the picture)")
+        val header = "${Blocks.now} P${card.id} $safeTitle  $safeAct${tr(S.vscreen_report_screen)}${d.width}x${d.height}$picSuffix"
+        val emptyLine = if (snap.items == null) tr(S.vscreen_report_no_text_read_ocr_returned)
+        else tr(S.vscreen_report_no_readable_text_or_widgets)
         return Triple(header, listOf(emptyLine), emptySet())
     }
 
     if (!fullList && card.canRef) {
         val diff = PageBook.diffElements(card.prevEls, els)
-        val header = tr(
-            "${Blocks.now} P${card.id} ${card.title}（第 ${card.prevSeenTurn} 轮看过，没变的 ${diff.unchanged.size} 个省略）  副屏 ${d.width}x${d.height}",
-            "${Blocks.now} P${card.id} ${card.title} (seen turn ${card.prevSeenTurn}, ${diff.unchanged.size} unchanged omitted)  screen ${d.width}x${d.height}",
-        ) + picSuffix
+        val header = tr(S.vscreen_report_p_seen_turn_unchanged_omitted, Blocks.now, card.id, safeTitle, card.prevSeenTurn, diff.unchanged.size, d.width, d.height) + picSuffix
         val outLines = ArrayList<String>()
         val shown = LinkedHashSet<El>()
         val changed = (diff.added + diff.modified.map { it.second }).sortedWith(compareBy({ it.box.centerY() }, { it.box.centerX() }))
@@ -1908,31 +1989,31 @@ private fun buildNowSection(
             shown += e
         }
         if (changed.size > limit) {
-            outLines += tr("（还有 ${changed.size - limit} 个变化未列出：act 不带步骤可看全部）", "(${changed.size - limit} more changed not listed: act with no steps lists all)")
+            outLines += tr(S.vscreen_report_more_changed_not_listed_act, changed.size - limit)
         }
         if (diff.removed.isNotEmpty()) {
-            val remShown = diff.removed.take(10).joinToString(tr("、", ", ")) { tr("“${it.label.take(20)}”", "\"${it.label.take(20)}\"") }
-            outLines += tr("− 不见了 ${diff.removed.size} 个：$remShown", "− ${diff.removed.size} gone: $remShown")
+            val remShown = diff.removed.take(10).joinToString(tr(S.automation_list_sep)) { ScreenText.quote(it.label, maxLen = 20) }
+            outLines += tr(S.vscreen_report_gone, diff.removed.size, remShown)
         }
         return Triple(header, outLines, shown)
     }
 
-    val header = "${Blocks.now} P${card.id} ${card.title}  ${snap.activity ?: tr("（副屏上没有应用）", "(no app on the screen)")}${tr("  副屏 ", "  screen ")}${d.width}x${d.height}$picSuffix"
+    val header = "${Blocks.now} P${card.id} $safeTitle  $safeAct${tr(S.vscreen_report_screen)}${d.width}x${d.height}$picSuffix"
     val ordered = els.sortedWith(compareBy({ it.box.centerY() }, { it.box.centerX() }))
     val taken = ordered.take(limit)
     val outLines = ArrayList<String>(taken.size + 1)
     taken.forEach { outLines += it.line() }
     if (ordered.size > limit) {
-        outLines += tr("（还有 ${ordered.size - limit} 个没列出：look x1,y1,x2,y2 列出那块的全部元素）", "(${ordered.size - limit} more not listed: look x1,y1,x2,y2 lists every element in that area)")
+        outLines += tr(S.vscreen_report_more_not_listed_look_x1, ordered.size - limit)
     }
     return Triple(header, outLines, taken.toSet())
 }
 
 /** 1.1.7: the four block headers (and the error header) in the current language. */
 object Blocks {
-    val done: String get() = tr("【做了什么】", "[Done]")
-    val meanwhile: String get() = tr("【这段时间】", "[Meanwhile]")
-    val now: String get() = tr("【现在】", "[Now]")
-    val notes: String get() = tr("【注意】", "[Notes]")
-    val error: String get() = tr("【错误】", "[Error]")
+    val done: String get() = tr(S.vscreen_report_done)
+    val meanwhile: String get() = tr(S.vscreen_report_meanwhile)
+    val now: String get() = tr(S.vscreen_report_now)
+    val notes: String get() = tr(S.vscreen_report_notes)
+    val error: String get() = tr(S.vscreen_report_error)
 }

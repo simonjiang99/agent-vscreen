@@ -1,6 +1,11 @@
 package com.kilon.agentvscreen.host
 
+import com.kilon.agentvscreen.S
 import android.content.Context
+import com.kilon.agentvscreen.api.Tokens
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import com.kilon.agentvscreen.core.BackgroundOperation
 import com.kilon.agentvscreen.tr
 import org.json.JSONArray
@@ -20,7 +25,7 @@ import org.json.JSONObject
  * (the system may freeze the app, remote callers cannot reach it) but do not stop a command by themselves.
  */
 object Readiness {
-    class Item(val code: String, val blocking: Boolean, val text: String) {
+    data class Item(val code: String, val blocking: Boolean, val text: String) {
         fun json(): JSONObject = JSONObject().put("code", code).put("blocking", blocking).put("text", text)
     }
 
@@ -63,54 +68,78 @@ object Readiness {
         val shellOwned: Boolean? = null,
         /** 2.0.0-beta2: OCR engines that crashed during self-test and are disabled for this app versionCode. */
         val ocrCrashedEngines: Set<String> = emptySet(),
+        /** Critical background loops (app or privileged service) that tripped or exited unexpectedly. */
+        val unhealthyWatchdogs: List<String> = emptyList(),
+        /** Root was authorized and intentionally stopped for on-demand sleep (restarts on wake/command). */
+        val rootSleeping: Boolean = false,
+        /**
+         * 2.0.4-beta6: the picture stays flat while accessibility reads a page that does not forbid screenshots
+         * (PictureFeed); the number is how many silent reconnects ran by themselves. null = the picture is fine.
+         */
+        val pictureStuckTries: Int? = null,
     )
 
+    private fun noPrivilege(privilege: String, rootSleeping: Boolean): Boolean =
+        privilege != "READY" && !rootSleeping
+
     fun evaluate(i: Inputs): List<Item> = buildList {
-        if (!i.serviceOn) add(Item("service_off", true, tr("用户关闭了 Agent-VScreen（用户的选择，不是故障）：请用户在 App 右上角的电源键里打开", "The user turned Agent-VScreen off (their choice, not a fault): ask them to turn it on with the power button at the top of the app")))
-        when (i.privilege) {
+        if (!i.serviceOn) add(Item("service_off", true, tr(S.readiness_the_user_turned_agent_vscreen)))
+        when {
             // 1.3: with Shizuku there, the next command reconnects by itself: a warning, not a block.
             // 1.4.0-beta4: only a channel that failed is reported. A connection that is merely not open (the service
             // was hidden or stopped, nothing has run yet) is the normal resting state: the next command opens it. It
             // was reported as "down … fix not_connected", and agents asked users to repair a service that was only off.
-            "READY" -> if (i.connection == "ERROR")
-                add(Item("not_connected", false, tr("副屏服务刚才没有响应，下一条命令会自动重连，不用用户做什么", "The screen service did not answer just now; the next command reconnects by itself, nothing for the user to do")))
-            // 1.4.2-beta3: Shizuku or root, whichever the user chose, says why in its own words.
-            else -> add(Item("no_privilege", true, Privileged.notReadyHint()))
+            i.privilege == "READY" -> if (i.connection == "ERROR")
+                add(Item("not_connected", false, tr(S.readiness_the_screen_service_did_not)))
+            // A deliberately sleeping Root provider is not a blocker; it starts on explicit use.
+            noPrivilege(i.privilege, i.rootSleeping) -> add(Item("no_privilege", true, Privileged.notReadyHint()))
         }
-        if (i.userStopped) add(Item("user_stopped", true, tr("用户按了“停止 AI”，只有用户能解除", "The user pressed \"Stop AI\"; only the user can lift it")))
+        if (i.userStopped) add(Item("user_stopped", true, tr(S.vscreen_screen_commands_the_user_pressed_stop_ai)))
         if (i.serviceOn && i.serviceAlive && !i.foreground)
-            add(Item("not_foreground_service", false, i.liveWhy ?: tr("服务不是前台服务，后台可能被冻结；用户打开一次 App 就会补上", "The service is not a foreground service and may be frozen in the background; opening the app once fixes it")))
+            add(Item("not_foreground_service", false, i.liveWhy ?: tr(S.readiness_the_service_is_not_a)))
         else if (i.frozen)
-            add(Item("frozen_in_background", false, i.liveWhy ?: tr("系统最近在后台冻结过 Agent-VScreen：需要用户在系统的后台管理里允许它后台活动", "The system recently froze Agent-VScreen in the background: the user must allow background activity in the system's background management")))
+            add(Item("frozen_in_background", false, i.liveWhy ?: tr(S.readiness_the_system_recently_froze_agent)))
         if (i.remoteMode != "off" && !i.remoteUp)
-            add(Item("remote_down", false, tr("其它设备访问打开了，但 Tailscale 现在没连上：其它设备上的 agent 连不进来", "Access from other devices is on but Tailscale is not connected now: agents on other devices cannot get in") +
-                (i.remoteWhy?.let { tr("（$it）", " ($it)") } ?: "")))
+            add(Item("remote_down", false, tr(S.readiness_access_from_other_devices_is) +
+                (i.remoteWhy?.let { tr(S.public_guide_text, it) } ?: "")))
         if (i.a11yOn == false)
-            add(Item("no_accessibility", false, tr("无障碍服务当前未连接（刚启动时系统可能还在绑定，几秒后会更新）：元素列表只有 OCR 文字（图标按钮没有文字、中文输入只能走剪贴板粘贴）。需要更稳时，请用户在 系统设置 › 无障碍 › 已安装的应用 › Agent-VScreen 打开。",
-                "The accessibility service is not connected (right after start the system may still be binding it; it updates in a few seconds): element lists have OCR text only (icon buttons have no text, non-ASCII typing goes through clipboard paste). For more reliability, ask the user to turn it on in Settings › Accessibility › Installed apps › Agent-VScreen.")))
+            add(Item("no_accessibility", false, tr(S.readiness_the_accessibility_service_is_not)))
         else if (i.a11ySeesScreen == false)
-            add(Item("accessibility_cannot_see_display", false, tr("无障碍已开启，但系统没有把副屏窗口交给它：控件树为空，元素列表只有 OCR 文字和截图。", "Accessibility is on, but the system does not give it the screen's windows: the widget tree is empty and element lists have only OCR text and screenshots.")))
+            add(Item("accessibility_cannot_see_display", false, tr(S.readiness_accessibility_is_on_but_the)))
         if (!i.powerProblems.isNullOrEmpty()) {
-            val p = i.powerProblems.joinToString(tr("、", ", "))
-            add(Item("background_network", false, tr("Agent-VScreen 切到后台后系统可能切断它的网络（$p），模型请求会报 connection abort。", "The system may cut Agent-VScreen's network in the background ($p); model requests may fail with connection abort. ") +
-                (if (i.privilege == "READY") tr("fix background_network 可用 Shizuku 自动加白名单（改系统设置，先征得用户同意）。", "fix background_network can add the exemptions via Shizuku (changes system settings; ask the user first).")
-                 else tr("请用户手动设置：${com.kilon.agentvscreen.core.VScreenPower.manualSteps()}", "Ask the user to set by hand: ${com.kilon.agentvscreen.core.VScreenPower.manualSteps()}"))))
+            val p = i.powerProblems.joinToString(tr(S.automation_list_sep))
+            val srcName = Privileged.name()
+            add(Item("background_network", false, tr(S.readiness_the_system_may_cut_agent, p) +
+                (if (i.privilege == "READY") tr(S.readiness_fix_background_network_can_add, srcName)
+                 else tr(S.readiness_ask_the_user_to_set, com.kilon.agentvscreen.core.VScreenPower.manualSteps()))))
         }
         if (i.ownFocus == false)
-            add(Item("no_display_focus", false, tr("副屏没有独立输入焦点（需要 Android 14+）：key back/enter 可能送不到；无效时直接 tap 页面上的返回/搜索按钮。", "The screen has no input focus of its own (needs Android 14+): key back/enter may not arrive; if they do nothing, tap the page's back / search buttons.")))
-        if (i.shellOwned == false)
-            add(Item("app_owned_display", false, tr("Shizuku 副屏服务不可用，只能用 App 自建副屏：系统可能把应用开到主屏。请用户在设置里重新连接后台操作。", "The Shizuku screen service is unavailable, so only the app's own screen can be used: the system may open apps on the main screen. Ask the user to reconnect background operation in settings.")))
+            add(Item("no_display_focus", false, tr(S.readiness_the_screen_has_no_input)))
+        // 2.0.4-beta7: worded as what is known. A flat picture may be the page itself; only `fix picture_stuck` detaches.
+        i.pictureStuckTries?.let { tries ->
+            add(Item("picture_stuck", false,
+                if (tries > 0) tr(S.readiness_picture_flat_reconnected, tries) else tr(S.readiness_picture_flat)))
+        }
+        if (i.shellOwned == false) {
+            val srcName = Privileged.name()
+            add(Item("app_owned_display", false, tr(S.readiness_the_screen_service_is_unavailable, srcName)))
+        }
         val mlCrashed = com.kilon.agentvscreen.core.VScreenOcr.ENGINE_MLKIT in i.ocrCrashedEngines
         val pdCrashed = com.kilon.agentvscreen.core.VScreenOcr.ENGINE_PADDLE in i.ocrCrashedEngines
         if (mlCrashed && pdCrashed) {
-            add(Item("ocr_unavailable", false, tr("OCR 不可用：PP-OCRv6 与 ML Kit 在自检时均崩溃，本版本已禁用；画面上的文字仅能靠无障碍和截图识别（运行 diag 或升级应用后重试）",
-                "OCR is unavailable: both PP-OCRv6 and ML Kit crashed during self-test and are disabled for this version; text on screen relies on accessibility and screenshots only (run diag or update the app to retry)")))
+            add(Item("ocr_unavailable", false, tr(S.readiness_ocr_is_unavailable_both_pp)))
         } else if (mlCrashed) {
-            add(Item("ocr_degraded", false, tr("ML Kit 在自检时崩溃，本版本已禁用，改由 PP-OCRv6 接手（运行 diag 或升级应用后重试）",
-                "ML Kit crashed during self-test and is disabled for this version; PP-OCRv6 took over (run diag or update the app to retry)")))
+            add(Item("ocr_degraded", false, tr(S.readiness_ml_kit_crashed_during_self)))
         } else if (pdCrashed) {
-            add(Item("ocr_degraded", false, tr("PP-OCRv6 在自检时崩溃，本版本已禁用，改由 ML Kit 接手（运行 diag 或升级应用后重试）",
-                "PP-OCRv6 crashed during self-test and is disabled for this version; ML Kit took over (run diag or update the app to retry)")))
+            add(Item("ocr_degraded", false, tr(S.readiness_pp_ocrv6_crashed_during_self)))
+        }
+        if (i.unhealthyWatchdogs.isNotEmpty()) {
+            val names = i.unhealthyWatchdogs.joinToString(", ")
+            add(Item(
+                "watchdog_unhealthy",
+                false,
+                tr(S.readiness_background_loop_stopped_or_tripped, names),
+            ))
         }
     }
 
@@ -124,6 +153,11 @@ object Readiness {
             Tailnet.Mode.SYSTEM -> HostService.server?.tailAddress != null
             else -> true
         }
+        val unhealthy = buildList {
+            addAll(com.kilon.agentvscreen.core.LoopWatchdog.process.unhealthyCriticalNames())
+            val remote = Liveness.gateJson()?.optJSONArray("watchdogs")
+            addAll(com.kilon.agentvscreen.core.LoopWatchdog.unhealthyFromJson(remote, prefix = "service/"))
+        }.distinct()
         return Inputs(
             serviceOn = !Prefs.blocked(ctx), serviceAlive = HostService.isAlive, foreground = Liveness.foreground,
             privilege = s.privilege.name, connection = s.connection.name, needsReconnect = s.needsExplicitReconnect,
@@ -131,11 +165,176 @@ object Readiness {
             remoteWhy = if (!remoteUp && phase != null) runCatching { Tailnet.line(ctx) }.getOrNull() else null,
             liveWhy = Liveness.problem(),
             ocrCrashedEngines = com.kilon.agentvscreen.core.VScreenOcr.crashedEngines(ctx),
+            unhealthyWatchdogs = unhealthy,
+            rootSleeping = Privileged.isRootSleeping(),
         )
     }
 
     /** The cheap answer (no shell call): ping, the wake-up check. */
     fun now(ctx: Context): List<Item> = evaluate(inputs(ctx))
+
+    /** Same passive result in the authenticated endpoint and in the phone checklist. Never evaluates a command. */
+    internal data class Passive(val blocking: List<String>) {
+        val ready: Boolean get() = blocking.isEmpty()
+        fun json(): JSONObject = JSONObject().put("ok", true).put("ready", ready)
+            .put("blocking", JSONArray(blocking))
+    }
+
+    private data class PassiveFacts(val serviceOn: Boolean, val privilege: String, val rootSleeping: Boolean,
+                                    val userStopped: Boolean, val hot: Boolean) {
+        fun readiness() = Passive(buildList {
+            if (!serviceOn) add("service_off")
+            if (noPrivilege(privilege, rootSleeping)) add("no_privilege")
+            if (userStopped) add("user_stopped")
+            if (hot) add("thermal_stop")
+        })
+    }
+
+    // No listener connection, Gate IPC, shell call or OCR. The caller of /v2/ready has already made its own request.
+    private fun passiveFacts(ctx: Context): PassiveFacts {
+        val s = BackgroundOperation.state.value
+        return PassiveFacts(!Prefs.blocked(ctx), s.privilege.name, Privileged.isRootSleeping(), s.userStopped, ThermalGuard.locked)
+    }
+
+    internal fun passive(ctx: Context): Passive = passiveFacts(ctx).readiness()
+
+    // Retain only a reference to a still-current token record, never another copy of a credential. A revision
+    // clears on process death; replacing or revoking a record makes any earlier observation ineligible.
+    private val proofs = MutableStateFlow<Set<Tokens.Token>>(emptySet())
+    internal val pairingChanges = proofs.asStateFlow()
+
+    internal fun noteAuthenticatedCheck(token: Tokens.Token) {
+        if (token.publicOnly || token.revoked || token.expired) return
+        proofs.update { old ->
+            val live = Tokens.list.value.toSet()
+            if (token in live) old.intersect(live) + token else old.intersect(live)
+        }
+    }
+
+    internal enum class Pairing { NONE, PENDING, ISSUED, CONFIRMED }
+    // Neither creation of the default token nor an unauthenticated CLI download proves an agent paired.
+    internal fun pairing(tokens: List<Tokens.Token>, verified: Set<Tokens.Token>): Pairing {
+        val active = tokens.filter { !it.publicOnly && !it.revoked && !it.expired }
+        return when {
+            active.any { !it.isPending && (it.lastUsedAt > 0L || it in verified) } -> Pairing.CONFIRMED
+            active.any { it.id != Tokens.MAIN && !it.isPending } -> Pairing.ISSUED
+            active.any { it.isPending } -> Pairing.PENDING
+            else -> Pairing.NONE
+        }
+    }
+
+    internal enum class Next(val label: Int) {
+        SERVICE(S.connection_status_open_service),
+        THERMAL(S.connection_status_open_thermal),
+        PORT(S.connection_status_open_port),
+        ADD_AGENT(S.connection_status_add_agent),
+        PAIRING(S.connection_status_open_pairing),
+        PRIVILEGE(S.connection_status_open_privilege),
+    }
+
+    /**
+     * How a row reads on the connect page. Only [PROBLEM] rows are shown there; the rest fold into one summary line
+     * and live on the status page. [IDLE] is a state that needs nothing (not checked yet, screen opens on demand).
+     */
+    internal enum class Level { OK, IDLE, WAITING, PROBLEM }
+
+    internal data class Step(val title: Int, val status: Int, val level: Level, val next: Next? = null)
+    internal enum class Port { NOT_BOUND, LISTENING }
+    internal enum class Capture { NO_DISPLAY, WAITING, AVAILABLE }
+    internal data class ConnectionFacts(
+        val passive: Passive,
+        val foregroundAlive: Boolean,
+        val onDemand: Boolean,
+        val port: Port,
+        val pairing: Pairing,
+        val privilege: String,
+        val rootSleeping: Boolean,
+        val capture: Capture,
+    )
+
+    internal fun steps(f: ConnectionFacts): List<Step> {
+        val hot = "thermal_stop" in f.passive.blocking
+        val off = "service_off" in f.passive.blocking
+        val ok = Level.OK
+        val bad = Level.PROBLEM
+        val service = when {
+            hot -> Step(S.connection_status_service, S.connection_status_thermal, bad, Next.THERMAL)
+            off -> Step(S.connection_status_service, S.connection_status_off, bad, Next.SERVICE)
+            f.foregroundAlive -> Step(S.connection_status_service, S.connection_status_running, ok)
+            f.onDemand && f.port != Port.NOT_BOUND -> Step(S.connection_status_service, S.connection_status_standby, ok)
+            else -> Step(S.connection_status_service, S.connection_status_not_running, bad, Next.SERVICE)
+        }
+        val port = when {
+            off || hot -> Step(S.connection_status_port, S.connection_status_not_checked, Level.IDLE)
+            f.port == Port.LISTENING -> Step(S.connection_status_port, S.connection_status_local_listener, ok)
+            else -> Step(S.connection_status_port, S.connection_status_not_listening, bad, Next.PORT)
+        }
+        val pairing = when (f.pairing) {
+            Pairing.NONE -> Step(S.connection_status_pairing, S.connection_status_not_paired, Level.WAITING, Next.ADD_AGENT)
+            Pairing.PENDING -> Step(S.connection_status_pairing, S.connection_status_code_pending, Level.WAITING, Next.PAIRING)
+            Pairing.ISSUED -> Step(S.connection_status_pairing, S.connection_status_token_issued, Level.WAITING, Next.PAIRING)
+            Pairing.CONFIRMED -> Step(S.connection_status_pairing, S.connection_status_auth_seen, ok)
+        }
+        val privilege = when {
+            f.rootSleeping -> Step(S.connection_status_privilege, S.connection_status_root_standby, ok)
+            "no_privilege" !in f.passive.blocking -> Step(S.connection_status_privilege, S.connection_status_privilege_ready, ok)
+            else -> Step(S.connection_status_privilege, when (f.privilege) {
+                "NOT_INSTALLED" -> S.connection_status_provider_missing
+                "NOT_RUNNING" -> S.connection_status_provider_stopped
+                "NOT_AUTHORIZED" -> S.connection_status_permission_missing
+                else -> S.connection_status_privilege_failed
+            }, bad, Next.PRIVILEGE)
+        }
+        val screen = when {
+            "user_stopped" in f.passive.blocking -> Step(S.connection_status_screen, S.connection_status_agent_stopped, bad, Next.SERVICE)
+            !f.passive.ready || f.port != Port.LISTENING || f.pairing != Pairing.CONFIRMED ->
+                Step(S.connection_status_screen, S.connection_status_not_checked, Level.IDLE)
+            f.capture == Capture.AVAILABLE -> Step(S.connection_status_screen, S.connection_status_frame_seen, ok)
+            f.capture == Capture.WAITING -> Step(S.connection_status_screen, S.connection_status_no_frame, Level.IDLE)
+            else -> Step(S.connection_status_screen, S.connection_status_no_display, Level.IDLE)
+        }
+        return listOf(service, port, pairing, privilege, screen)
+    }
+
+    /** The one line the connect page shows for all of [steps]: the problems count, else waiting for an agent, else normal. */
+    internal fun summary(steps: List<Step>): Pair<Level, Int> {
+        val problems = steps.count { it.level == Level.PROBLEM }
+        return when {
+            problems > 0 -> Level.PROBLEM to problems
+            steps.any { it.level == Level.WAITING } -> Level.WAITING to 0
+            else -> Level.OK to 0
+        }
+    }
+
+    /** Observes the registered listener and an existing frame timestamp. Never opens a socket or reads pixels. */
+    internal fun connectionSteps(ctx: Context): List<Step> {
+        val facts = passiveFacts(ctx)
+        val result = facts.readiness()
+        val server = HostService.server
+        val port = if (facts.serviceOn && !facts.hot && server?.running == true && server.boundPort > 0)
+            Port.LISTENING else Port.NOT_BOUND
+        val pair = pairing(Tokens.list.value, proofs.value)
+        val d = if (result.ready && port == Port.LISTENING && pair == Pairing.CONFIRMED)
+            BackgroundOperation.currentDisplay() else null
+        val capture = when {
+            d == null -> Capture.NO_DISPLAY
+            d.parked || d.latestCaptureAtMs < 0L -> Capture.WAITING
+            else -> Capture.AVAILABLE
+        }
+        return steps(ConnectionFacts(result, HostService.isAlive, !Prefs.serviceOn(ctx), port,
+            pair, facts.privilege, facts.rootSleeping, capture))
+    }
+
+    internal fun connectionDiagnostic(ctx: Context): DiagSection {
+        val steps = connectionSteps(ctx)
+        return DiagSection(
+            "connection_setup", tr(S.connection_status_title),
+            full = steps.joinToString("\n") { tr(S.connection_status_line, tr(it.title), tr(it.status)) },
+            brief = steps.filter { it.level == Level.PROBLEM || it.level == Level.WAITING }.joinToString("\n") { tr(S.connection_status_line, tr(it.title), tr(it.status)) }
+                .ifEmpty { null },
+            topics = setOf(FeedbackTopic.CONNECT),
+        )
+    }
 
     /** The full answer, with the facts that need the screen and the system (status, fix). */
     fun full(ctx: Context, d: com.kilon.agentvscreen.core.VScreenDisplay?): List<Item> {
@@ -145,6 +344,7 @@ object Readiness {
             a11ySeesScreen = if (a11y && d != null) BackgroundOperation.nodeRoots(d.displayId).isNotEmpty() || runCatching { com.kilon.agentvscreen.core.VScreenShell.topActivity(d.displayId) }.getOrNull() == null else null,
             powerProblems = runCatching { com.kilon.agentvscreen.core.VScreenPower.check(ctx).let { if (it.ok) emptyList() else it.problems() } }.getOrNull(),
             ownFocus = d?.ownFocus, shellOwned = d?.shellOwned,
+            pictureStuckTries = d?.let { com.kilon.agentvscreen.core.VScreenPerception.pictureStuck(it.displayId)?.tries },
         ))
     }
 

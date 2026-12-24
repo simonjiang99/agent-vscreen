@@ -1,5 +1,7 @@
 package com.kilon.agentvscreen.host
 
+import com.kilon.agentvscreen.S
+import com.kilon.agentvscreen.tr
 import android.app.Application
 import android.content.Context
 import com.kilon.agentvscreen.host.AppLogger
@@ -86,28 +88,29 @@ object ShizukuManager {
     /** First installed Shizuku-protocol manager package, or null. */
     fun installedManagerPackage(): String? = backend?.installedManagerPackage()
 
+    /** All dynamically discovered Shizuku-protocol manager packages (including forks). */
+    fun discoveredManagerPackages(): Set<String> =
+        (backend?.discoveredManagerPackages().orEmpty() + ShizukuBackend.KNOWN_MANAGER_PACKAGES).toSet()
+
+    /** Human-readable provider label ("Shizuku", "AXManager", "Sui", or fork app label). */
+    fun providerLabel(): String? = backend?.providerLabel()
+
     fun diagnostics(ctx: Context): String {
         val b = backend ?: return "Shizuku: not initialized"
         val manager = b.installedManagerPackage()
         val version = manager?.let { runCatching { ctx.packageManager.getPackageInfo(it, 0).versionName }.getOrNull() }
         val managed = ctx.getSystemService(android.os.UserManager::class.java)?.isManagedProfile
         return "Shizuku: state=${b.snapshot().state} binder=${b.isBinderAlive()} permission=${b.isPermissionGranted()} " +
-            "manager=${manager ?: "none"} version=${version ?: "-"} appUid=${android.os.Process.myUid()} managedProfile=$managed"
+            "provider=${b.providerLabel() ?: "none"} manager=${manager ?: "none"} version=${version ?: "-"} appUid=${android.os.Process.myUid()} managedProfile=$managed"
     }
 
-    fun missingBinderHint() = com.kilon.agentvscreen.tr(
-        "Shizuku 没在运行：手机重启后要在 Shizuku 里重新启动它。已经在运行的话，确认它和本应用在同一个用户或工作资料里。",
-        "Shizuku is not running: after a phone restart it must be started again in Shizuku. If it is running, check that it is in the same Android user or work profile as this app.",
-    )
+    fun missingBinderHint() = tr(S.shizuku_manager_shizuku_is_not_running_after)
 
     /** The id of the latest permission request, so a delayed check can tell its own answer from a retry's. */
     fun attempt(): Int = backend?.attempts?.current ?: 0
 
-    fun deniedHint() = com.kilon.agentvscreen.tr(
-        "Shizuku 没有授权。点了拒绝的话，再点“授权 Shizuku”并允许。如果 Shizuku 弹的是“adb 权限受限”，是手机系统限制了 adb（Shizuku 本身在运行）：",
-        "Shizuku did not grant. If you tapped Deny, tap \"Grant Shizuku\" again and allow. If Shizuku said \"adb permission limited\", the phone's system limits adb (Shizuku itself is running): ",
-    ) + com.kilon.agentvscreen.core.Vendor.of(com.kilon.agentvscreen.core.Vendor.keyOf(android.os.Build.MANUFACTURER, android.os.Build.BRAND)).adbLimitedFix() +
-        com.kilon.agentvscreen.tr("。改完在 Shizuku 里停止再重新启动它，再回来授权。", ". After changing it, stop and start Shizuku again, then come back and grant.")
+    fun deniedHint() = tr(S.shizuku_manager_shizuku_did_not_grant_if) + com.kilon.agentvscreen.core.Vendor.of(com.kilon.agentvscreen.core.Vendor.keyOf(android.os.Build.MANUFACTURER, android.os.Build.BRAND)).adbLimitedFix() +
+        tr(S.shizuku_manager_after_changing_it_stop_and)
 
     /** What happened, for the button to say so (it is never silent). The state is re-read either way. */
     fun requestPermission(): ShizukuBackend.Ask {

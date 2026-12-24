@@ -1,5 +1,6 @@
 package com.kilon.agentvscreen.core
 
+import com.kilon.agentvscreen.S
 import com.kilon.agentvscreen.tr
 
 import android.content.Context
@@ -74,6 +75,7 @@ object BackgroundOperation {
         val recording: Boolean = true,
         val connection: Connection = Connection.DISCONNECTED,
         val connectionError: String? = null,
+        val shellExecReady: Boolean = false,
         /** True after 停止并释放 / feature off / failure: the agent may not auto-connect. */
         val needsExplicitReconnect: Boolean = false,
         val displayId: Int? = null,
@@ -115,6 +117,7 @@ object BackgroundOperation {
         val titleSession: String? = null,
     ) {
         val agentTitle: String? get() = titleText?.takeIf { titleSession != null && titleSession == ownerSessionId }
+        val displayServiceReady: Boolean get() = connection == Connection.READY && VScreenRemoteDisplay.isConnected()
     }
 
     private val _state = MutableStateFlow(State())
@@ -155,8 +158,7 @@ object BackgroundOperation {
                 (pkg ?: slot.selected)?.takeIf { it in slot.apps }
             }
         } ?: return
-        throw ActionError("APP_PARKED", tr("$blocked 已停放，先用 `vscreen handoff unpark $blocked` 移回副屏，或用 launch 切到别的应用。",
-            "$blocked is parked. Bring it back with `vscreen handoff unpark $blocked`, or use launch to select another app."),
+        throw ActionError("APP_PARKED", tr(S.background_operation_is_parked_bring_it_back, blocked),
             org.json.JSONObject().put("package", blocked))
     }
 
@@ -190,23 +192,23 @@ object BackgroundOperation {
     private fun checkParkingOwner(sid: String, d: VScreenDisplay) {
         val s = _state.value
         if (s.userStopped) throw ActionError("USER_STOPPED", userStoppedMessage())
-        if (s.takeoverSessionId == sid) throw ActionError("USER_TAKEOVER", tr("用户正在接管副屏", "The user is controlling the screen"))
+        if (s.takeoverSessionId == sid) throw ActionError("USER_TAKEOVER", tr(S.background_operation_the_user_is_controlling_the))
         if (s.ownerSessionId != sid || display !== d || d.released)
-            throw ActionError("NO_SCREEN", tr("会话不再持有副屏", "This session no longer owns the screen"))
+            throw ActionError("NO_SCREEN", tr(S.background_operation_this_session_no_longer_owns))
     }
 
     private fun parkingFailure(detail: String? = null) = ActionError("HANDOFF_DENIED",
-        tr("系统未能完成停放或取回任务", "The system could not park or restore the task") + (detail?.takeIf { it.isNotBlank() }?.let { ": $it" } ?: ""))
+        tr(S.background_operation_the_system_could_not_park) + (detail?.takeIf { it.isNotBlank() }?.let { ": $it" } ?: ""))
 
     private fun missingParkingTask(pkg: String) = ActionError("HANDOFF_NO_TASK",
-        tr("找不到 $pkg 的任务", "No task found for $pkg"))
+        tr(S.background_operation_no_task_found_for, pkg))
 
     internal fun parkApp(sid: String, d: VScreenDisplay, pkg: String): Int = synchronized(parkingOps) {
         checkParkingOwner(sid, d)
         requireNotParked(sid, pkg)
         val task = (VScreenHandoff.tasksOrNull(d.displayId) ?: throw parkingFailure())
             .firstOrNull { it.pkg == pkg } ?: throw missingParkingTask(pkg)
-        if (VScreenShell.isProtected(pkg)) throw parkingFailure(tr("这是受保护的应用", "This app is protected"))
+        if (VScreenShell.isProtected(pkg)) throw parkingFailure(tr(S.background_operation_this_app_is_protected))
         val slot = synchronized(parkingLock) {
             checkParkingOwner(sid, d)
             parking?.takeIf { it.sessionId == sid && it.active === d } ?: ParkedApps(sid, d).also { parking = it }
@@ -258,7 +260,7 @@ object BackgroundOperation {
                 throw parkingFailure(moved.getOrNull()?.second ?: moved.exceptionOrNull()?.message)
         }
         checkParkingOwner(sid, d)
-        if (!VScreenShell.bringToFront(d.displayId, task)) throw parkingFailure(tr("任务没有回到副屏前台", "The task is not in front on the screen"))
+        if (!VScreenShell.bringToFront(d.displayId, task)) throw parkingFailure(tr(S.background_operation_the_task_is_not_in))
         synchronized(parkingLock) {
             if (parking !== slot) throw parkingFailure()
             slot.apps.remove(pkg)
@@ -282,17 +284,48 @@ object BackgroundOperation {
             val owner = _state.value.ownerSessionId
             // 1.4.2-beta4: never release the screen the user is holding; the hand-back starts the idle time again.
             val inTurn = owner != null && synchronized(lock) { tasks.containsKey(owner) }
-            if (TakeoverRules.mayIdle(inTurn, holds, _state.value.takeoverSessionId)) releaseScreen(tr("空闲 ${IDLE_TTL_MS / 60_000} 分钟，已释放画面（保留连接）", "Idle for ${IDLE_TTL_MS / 60_000} minutes, picture released (connection kept)"))
+            // 2.0.2-beta2: on demand the screen closes soon after the turn, but not while the user is looking at this
+            // app (the full-screen page or the home preview of what the agent left): look again once they leave.
+            if (idleReleaseOnDemand && !onDemand() && display != null) {
+                idleReleaseAt = 0L
+                mainHandler.post { scheduleIdleRelease() }
+                return@Thread
+            }
+            if ((idleReleaseOnDemand && com.kilon.agentvscreen.host.AppFront.visible ||
+                    com.kilon.agentvscreen.cmd.Teach.lesson.value is com.kilon.agentvscreen.cmd.Lesson.Review) && display != null) {
+                idleReleaseAt = 0L
+                mainHandler.post { scheduleIdleRelease() }
+                return@Thread
+            }
+            if (TakeoverRules.mayIdle(inTurn, holds, _state.value.takeoverSessionId)) releaseScreen(
+                if (idleReleaseOnDemand) tr(S.background_operation_on_demand_screen_closed_after_turn)
+                else tr(S.background_operation_idle_for_minutes_picture_released, IDLE_TTL_MS / 60_000))
             idleReleaseAt = 0L
             // A background rule is watching this screen: keep it, look again later.
             if (holds > 0 && display != null) mainHandler.post { scheduleIdleRelease() }
         }.apply { isDaemon = true; name = "vscreen-idle-release" }.start()
     }
 
+    /** The idle release now scheduled is the short on-demand one ([idleTtlMs]). */
+    @Volatile private var idleReleaseOnDemand = false
+
+    /**
+     * 2.0.2-beta2: on demand the user wants nothing left running once the agent is done, so the idle screen (and the
+     * apps on it) closes [com.kilon.agentvscreen.host.OnDemand.SCREEN_GRACE_MS] after the turn, not [IDLE_TTL_MS]
+     * later; then the service stops by itself. Always running keeps the page for the next turn as before.
+     */
+    fun onDemand(): Boolean = appContext?.let {
+        runCatching { com.kilon.agentvscreen.host.ServiceControl.now(it) == com.kilon.agentvscreen.host.ServiceControl.State.HIDDEN }.getOrDefault(false)
+    } ?: false
+
+    fun idleTtlMs(): Long = if (onDemand()) com.kilon.agentvscreen.host.OnDemand.SCREEN_GRACE_MS else IDLE_TTL_MS
+
     private fun scheduleIdleRelease() {
         mainHandler.removeCallbacks(idleRelease)
-        idleReleaseAt = SystemClock.elapsedRealtime() + IDLE_TTL_MS
-        mainHandler.postDelayed(idleRelease, IDLE_TTL_MS)
+        val ttl = idleTtlMs()
+        idleReleaseOnDemand = ttl < IDLE_TTL_MS
+        idleReleaseAt = SystemClock.elapsedRealtime() + ttl
+        mainHandler.postDelayed(idleRelease, ttl)
     }
 
     // ── v21: idle power saving ─────────────────────────────────────────────
@@ -306,7 +339,8 @@ object BackgroundOperation {
             val owner = s.ownerSessionId
             val busy = owner != null && synchronized(lock) { tasks.containsKey(owner) }
             val d = display
-            if (!busy && holds == 0 && s.idle && s.takeoverSessionId == null && d != null && !d.released && VScreenStore.idlePowerSave.value) {
+            val reviewingLesson = com.kilon.agentvscreen.cmd.Teach.lesson.value is com.kilon.agentvscreen.cmd.Lesson.Review
+            if (!busy && !reviewingLesson && holds == 0 && s.idle && s.takeoverSessionId == null && d != null && !d.released && VScreenStore.idlePowerSave.value) {
                 if (d.park()) {
                     _state.update { it.copy(powerSaving = true) }
                     AppLogger.info(TAG, "idle display ${d.displayId} paused to save power")
@@ -356,13 +390,18 @@ object BackgroundOperation {
 
     /** Background rules watching the screen between turns: while > 0 the idle screen is neither paused nor released. */
     @Volatile private var holds = 0
+    private val _awakeHolds = MutableStateFlow(0)
+    val awakeHolds: StateFlow<Int> = _awakeHolds.asStateFlow()
     /** Sessions with a chat turn running right now (onTaskStarted .. onTaskFinished). */
     private val turns = HashSet<String>()
+    private val _activeTurns = MutableStateFlow<Set<String>>(emptySet())
+    val activeTurns: StateFlow<Set<String>> = _activeTurns.asStateFlow()
 
     fun hold(on: Boolean) {
         val now = synchronized(lock) { holds = (holds + if (on) 1 else -1).coerceAtLeast(0); holds }
+        _awakeHolds.value = now
         if (on) {
-            VScreenAwake.kick(tr("盯守", "Watching"))
+            VScreenAwake.kick("watching")
             mainHandler.removeCallbacks(idlePark)
             display?.takeIf { it.parked }?.let { d -> runCatching { unpark(d) } }
         } else if (now == 0 && _state.value.idle && display != null) {
@@ -429,7 +468,7 @@ object BackgroundOperation {
 
     // ── settings ───────────────────────────────────────────────────────────
 
-    fun setEnabled(on: Boolean, reason: String = tr("已关闭后台操作", "Background operation turned off")) {
+    fun setEnabled(on: Boolean, reason: String = tr(S.background_operation_background_operation_turned_off)) {
         prefs.edit().putBoolean(K_ENABLED, on).apply()
         if (!on) {
             // Off = stop everything; using it again needs an explicit connect. 1.4.2-beta6: off first, so a command
@@ -485,46 +524,72 @@ object BackgroundOperation {
         _state.update {
             var next = it.copy(
                 privilege = priv,
+                shellExecReady = it.shellExecReady && priv == Privilege.READY,
                 accessibilityConnected = VScreenAccessibilityService.getInstance() != null,
                 screenWidth = w, screenHeight = h, screenDpi = dpi,
             )
             // A READY connection whose privilege disappeared is no longer real.
             if (next.connection == Connection.READY && priv != Privilege.READY) {
-                next = next.copy(
-                    connection = Connection.ERROR,
-                    connectionError = tr("特权连接已断开（${com.kilon.agentvscreen.host.Privileged.name()} ${priv.label()}）", "Privileged connection lost (${com.kilon.agentvscreen.host.Privileged.name()} ${priv.label()})"),
-                    needsExplicitReconnect = true,
-                )
+                next = if (com.kilon.agentvscreen.host.Privileged.isRootSleeping()) {
+                    next.copy(connection = Connection.DISCONNECTED, connectionError = null, needsExplicitReconnect = false)
+                } else {
+                    next.copy(
+                        connection = Connection.ERROR,
+                        connectionError = tr(S.background_operation_privileged_connection_lost, com.kilon.agentvscreen.host.Privileged.name(), priv.label()),
+                        needsExplicitReconnect = true,
+                    )
+                }
             }
             next
         }
-        if (_state.value.connection == Connection.ERROR && display != null) releaseScreen(tr("连接失效", "Connection lost"))
+        // A failed UserService probe must not tear down the user's fallback screen.
+        if (_state.value.connection == Connection.ERROR && display != null && (priv != Privilege.READY || display?.shellOwned == true))
+            releaseScreen(tr(S.background_operation_connection_lost))
     }
 
     // ── connection ─────────────────────────────────────────────────────────
 
-    /** Explicit 连接. Verifies the privileged channel for real; does not create a screen. */
-    fun connect(): State {
+    /** The command channel can still work after a UserService death. Do not probe or release on the callback thread. */
+    internal fun displayServiceLost() {
+        _state.update {
+            if (it.connection != Connection.READY || VScreenRemoteDisplay.isConnected()) it
+            else it.copy(connection = Connection.ERROR, connectionError = tr(S.vscreen_remote_display_disconnected), needsExplicitReconnect = true)
+        }
+    }
+
+    /** Verify shell execution and the display service independently, without creating a screen. */
+    fun connect(force: Boolean = false): State {
         if (!_state.value.enabled) {
-            _state.update { it.copy(connection = Connection.ERROR, connectionError = tr("请先启用后台操作", "Turn on background operation first")) }
+            _state.update { it.copy(connection = Connection.ERROR, shellExecReady = false, connectionError = tr(S.background_operation_turn_on_background_operation_first)) }
             return _state.value
         }
-        _state.update { it.copy(connection = Connection.CONNECTING, connectionError = null) }
+        _state.update { it.copy(connection = Connection.CONNECTING, shellExecReady = false, connectionError = null) }
         refreshStatus()
+        if (_state.value.privilege != Privilege.READY &&
+            com.kilon.agentvscreen.host.Privileged.via == com.kilon.agentvscreen.host.Privileged.Via.ROOT &&
+            com.kilon.agentvscreen.host.RootBackend.canAutoStart()
+        ) {
+            appContext?.let { com.kilon.agentvscreen.host.RootBackend.remember(it) }
+            com.kilon.agentvscreen.host.RootBackend.awaitBinder()
+            refreshStatus()
+        }
         val s = _state.value
-        val error: String? = when (s.privilege) {
+        val shellError: String? = when (s.privilege) {
             Privilege.NOT_INSTALLED, Privilege.NOT_RUNNING, Privilege.NOT_AUTHORIZED -> com.kilon.agentvscreen.host.Privileged.notReadyHint()
             Privilege.READY -> {
                 val r = VScreenShell.run(arrayOf("id"), 5_000L)
-                if (r.exitCode != 0) tr("特权通道无响应：${r.combined.take(160)}", "The privileged channel does not answer: ${r.combined.take(160)}")
+                if (r.exitCode != 0) tr(S.background_operation_the_privileged_channel_does_not, r.combined.take(160))
                 else null
             }
         }
+        val serviceError = if (shellError == null) VScreenRemoteDisplay.verifyService(force).exceptionOrNull() else null
+        val error = shellError ?: serviceError?.let { it.message ?: it.javaClass.simpleName }
         _state.update {
-            if (error == null) it.copy(connection = Connection.READY, connectionError = null, needsExplicitReconnect = false)
-            else it.copy(connection = Connection.ERROR, connectionError = error, needsExplicitReconnect = true)
+            if (it.connection != Connection.CONNECTING) it
+            else it.copy(connection = if (error == null) Connection.READY else Connection.ERROR,
+                shellExecReady = shellError == null, connectionError = error, needsExplicitReconnect = error != null)
         }
-        AppLogger.info(TAG, "connect -> ${_state.value.connection} ${error ?: ""}")
+        AppLogger.info(TAG, "connect shell_exec_ready=${shellError == null} display_service_ready=${error == null} ${serviceError?.techMessage().orEmpty()}")
         return _state.value
     }
 
@@ -533,24 +598,44 @@ object BackgroundOperation {
      * released; the next command connects through the new one by itself (this is not a stop).
      */
     fun privilegeChanged() {
-        releaseScreen(tr("换了权限来源", "Permission source changed"))
-        _state.update { it.copy(connection = Connection.DISCONNECTED, connectionError = null, needsExplicitReconnect = false, operating = false) }
+        releaseScreen(tr(S.background_operation_permission_source_changed))
+        _state.update { it.copy(connection = Connection.DISCONNECTED, shellExecReady = false, connectionError = null, needsExplicitReconnect = false, operating = false) }
         refreshStatus()
     }
 
-    /** 停止并释放: stop operating, destroy the screen; reuse needs an explicit connect. */
-    fun stopAndRelease(reason: String = tr("已停止并释放", "Stopped and released")) {
+    /** 停止并释放: stop operating, destroy the screen and atomically reset every active turn/waiting/UI field. */
+    fun stopAndRelease(reason: String = tr(S.background_operation_stopped_and_released)) {
         // 1.4.2-beta6: nothing planned before this (service off, on demand, stopped and released) may act afterwards.
         Control.bump()
+        com.kilon.agentvscreen.api.Turns.finishAll()
+        com.kilon.agentvscreen.host.Needs.clearAll()
         releaseScreen(reason)
-        synchronized(lock) { tasks.clear() }
+        TaskLog.endAllOpen()
+        val cleared = synchronized(lock) {
+            tasks.clear()
+            turns.clear()
+            rereadOwed.clear()
+            emptySet<String>()
+        }
+        _activeTurns.value = cleared
         _state.update {
             it.copy(
                 connection = Connection.DISCONNECTED,
+                shellExecReady = false,
                 connectionError = null,
                 needsExplicitReconnect = true,
+                displayId = null,
+                ownerSessionId = null,
                 takeoverSessionId = null,
                 operating = false,
+                action = null,
+                idle = true,
+                powerSaving = false,
+                userStopped = false,
+                stoppedAt = 0L,
+                windowHidden = false,
+                titleText = null,
+                titleSession = null,
                 note = reason,
             )
         }
@@ -565,7 +650,7 @@ object BackgroundOperation {
 
     fun disableDownscale(pkg: String): DownscaleFix {
         val aps = runCatching { VScreenDownscale.apsDisable(pkg) }
-            .getOrElse { VScreenDownscale.Outcome(VScreenDownscale.Status.FAILED, tr("荣耀APS：${it.message}", "Honor APS: ${it.message}")) }
+            .getOrElse { VScreenDownscale.Outcome(VScreenDownscale.Status.FAILED, tr(S.background_operation_honor_aps, it.message)) }
         return when (aps.status) {
             VScreenDownscale.Status.CHANGED -> { unscaled.add(pkg); DownscaleFix(true, "aps_changed", aps.text) }
             // No vendor APS on this phone (vivo, Xiaomi, ...): Android's own per-app switches are the lever.
@@ -580,6 +665,12 @@ object BackgroundOperation {
 
     /** v0.5: the live background screen (null when none). */
     fun currentDisplay(): VScreenDisplay? = display?.takeIf { !it.released }
+
+    /**
+     * 2.0.3-beta2 (#83): agent commands running right now, over all sessions (kept by [com.kilon.agentvscreen.api.Turns]).
+     * Zero while an agent is thinking between commands: background work (recording, reading) may slow down then.
+     */
+    @Volatile var commandsInFlight: Int = 0
 
     /** v0.5: work is pending on the background screen — the owner's chat turn is running, or a watch holds it. */
     /** 2.0.0: an agent's chat turn owns the screen right now (not a watch between turns, not the user's takeover). */
@@ -639,6 +730,8 @@ object BackgroundOperation {
         // 1.4.0-beta4: the task on a screen ends with the screen, even when its agent never said done.
         _state.value.ownerSessionId?.let { TaskLog.onTurnEnd(it, _state.value.userStopped) }
         _state.update { it.copy(displayId = null, ownerSessionId = null, takeoverSessionId = null, operating = false, note = reason) }
+        InputReach.invalidate(d.displayId)
+        VScreenAwake.reconcile(tr(S.background_operation_display_released))
         AppLogger.info(TAG, "released display ${d.displayId} gen=${d.generation}: $reason")
         // A lesson being recorded and the questions answered on this screen end with it (1.3.0-beta14).
         com.kilon.agentvscreen.cmd.Teach.screenClosed(appContext)
@@ -659,10 +752,11 @@ object BackgroundOperation {
                 if (rereadOwed.owes(sessionId)) { t.rereadRequired = true; t.rereadReason = rereadOwed.settle(sessionId) }
             }
             turns.add(sessionId)
+            _activeTurns.value = turns.toSet()
         }
         // A window the user hid during the previous turn comes back for the new one.
         if (_state.value.windowHidden) _state.update { it.copy(windowHidden = false) }
-        VScreenAwake.kick(tr("任务开始", "Task started"))
+        VScreenAwake.kick("task started")
     }
 
     /**
@@ -671,7 +765,11 @@ object BackgroundOperation {
      */
     fun onTaskFinished(sessionId: String) {
         if (sessionId.isEmpty()) return
-        synchronized(lock) { tasks.remove(sessionId); turns.remove(sessionId) }
+        synchronized(lock) {
+            tasks.remove(sessionId)
+            turns.remove(sessionId)
+            _activeTurns.value = turns.toSet()
+        }
         clearParking(sessionId)
         // 2.0.0: the phone's screen is let go as soon as the turn ends, not at the keeper's next check.
         VScreenAwake.syncScreenLock()
@@ -698,8 +796,9 @@ object BackgroundOperation {
             // (handed back, closed, or the launch failed) and the next agent may take the screen over as before.
             val held = !ManualScreen.isManual(sessionId) && TakeoverRules.survivesTurnEnd(_state.value.takeoverSessionId, sessionId)
             if (ManualScreen.isManual(sessionId) && _state.value.takeoverSessionId == sessionId) controlChange(agentAllowedAfter = true) { it.copy(takeoverSessionId = null) }
-            _state.update { it.copy(operating = false, idle = true, note = if (held) tr("本轮结束，你还在接管副屏；交还后 AI 会先看一眼画面再继续", "Turn over; you still hold the screen. Once you hand it back, the AI looks at it before going on")
-                else tr("本轮结束，副屏保留 ${IDLE_TTL_MS / 60_000} 分钟", "Turn over; the screen is kept for ${IDLE_TTL_MS / 60_000} minutes")) }
+            _state.update { it.copy(operating = false, idle = true, note = if (held) tr(S.background_operation_turn_over_you_still_hold)
+                else if (onDemand()) tr(S.background_operation_on_demand_turn_over_screen_closes)
+                else tr(S.background_operation_turn_over_the_screen_is, IDLE_TTL_MS / 60_000)) }
             if (!held) {
                 scheduleIdleRelease()
                 scheduleIdlePark(if (parkSoonFor == sessionId) 1_500L else PARK_AFTER_MS)
@@ -729,13 +828,63 @@ object BackgroundOperation {
         // 1.4.2-beta6: nor while the user has stopped it (every agent action is refused then).
         if (s.ownerSessionId == sessionId && s.userStopped) throw ActionError("USER_STOPPED", userStoppedMessage())
         if (s.ownerSessionId == sessionId && s.takeoverSessionId != null) throw ActionError("USER_TAKEOVER",
-            tr("用户正在接管副屏，不能现在释放（副屏没有动）。停下来告诉用户，等用户交还后再 release", "The user is controlling the screen, so it cannot be released now (nothing was changed). Stop and tell the user; release once the user hands it back"))
-        if (s.ownerSessionId == sessionId) releaseScreen(tr("已按要求释放画面（保留连接）", "Picture released as asked (connection kept)"))
+            tr(S.background_operation_the_user_is_controlling_the_2))
+        if (s.ownerSessionId == sessionId) releaseScreen(tr(S.background_operation_picture_released_as_asked_connection))
     }
 
     /** 1.4.2-beta4: the user's own "close screen" (full screen page): always allowed, a takeover included. */
     fun userRelease(sessionId: String) {
-        if (_state.value.ownerSessionId == sessionId) { Control.bump(); releaseScreen(tr("你关闭了副屏", "You closed the screen")) }
+        if (_state.value.ownerSessionId == sessionId) { Control.bump(); releaseScreen(tr(S.background_operation_you_closed_the_screen)) }
+    }
+
+    /**
+     * Immediately free [sessionId]'s active turn/ownership of the live screen so a waiting agent can take over
+     * right away (keeping the virtual screen & current page intact).
+     */
+    fun releaseOwnerForHandover(sessionId: String) {
+        if (sessionId.isEmpty()) return
+        // Detach the live display before draining the old turn. A late completion has no owner to resume.
+        controlChange(agentAllowedAfter = true) { st ->
+            if (st.ownerSessionId == sessionId) {
+                st.copy(
+                    ownerSessionId = null,
+                    operating = false,
+                    action = null,
+                    idle = true,
+                    takeoverSessionId = null,
+                    userStopped = false,
+                    stoppedAt = 0L,
+                    titleText = if (st.titleSession == sessionId) null else st.titleText,
+                    titleSession = if (st.titleSession == sessionId) null else st.titleSession,
+                )
+            } else st
+        }
+        com.kilon.agentvscreen.api.Turns.forceFinish(sessionId)
+        com.kilon.agentvscreen.host.Needs.clearOwner(sessionId)
+        mainHandler.post {
+            if (display != null && _state.value.ownerSessionId == null) {
+                scheduleIdleRelease()
+                scheduleIdlePark()
+            }
+        }
+        AppLogger.info(TAG, "user freed screen ownership from $sessionId for handover")
+    }
+
+    /**
+     * End the active background-screen run (whether manual or agent-owned) cleanly without disabling the service:
+     * releases the virtual screen, ends active turns, clears any hidden-window or user-stop state, and leaves the
+     * engine ready for the next command or manual launch.
+     */
+    fun endCurrentRun(reason: String = tr(S.background_operation_you_closed_the_screen)) {
+        val owner = _state.value.ownerSessionId
+        _state.update { it.copy(windowHidden = false, userStopped = false, stoppedAt = 0L) }
+        if (owner != null && ManualScreen.isManual(owner)) {
+            ManualScreen.end { Control.bump(); releaseScreen(reason) }
+            com.kilon.agentvscreen.host.Needs.clearAll()
+            return
+        }
+        if (owner != null) com.kilon.agentvscreen.api.Turns.forceFinish(owner)
+        stopAndRelease(reason)
     }
 
     /** 1.4.2-beta4: the user holds [sessionId]'s screen right now (for replies that must not say otherwise). */
@@ -756,6 +905,9 @@ object BackgroundOperation {
             else { _state.update(update); Control.bump() }
         }
         Control.fence(display?.takeIf { !it.released }?.displayId, e, agentAllowedAfter && agentMayAct(_state.value))
+        // 2.0.2-beta1: whenever control changes hands (takeover, hand-back, Stop) the screen's windows are put back
+        // to full screen before the next look: what the user did with them is not left for the agent to find.
+        VScreenHandoff.settleAsync(currentDisplayId(), "control")
     }
 
     private val controlLock = Any()
@@ -763,10 +915,9 @@ object BackgroundOperation {
     private fun agentMayAct(s: State) = !s.userStopped && s.takeoverSessionId == null
 
     /** Tell the service the current control on a screen this process just made or adopted. */
-    private fun fenceNow(d: VScreenDisplay) {
-        runCatching { VScreenRemoteDisplay.fence(d.displayId, Control.epoch, agentMayAct(_state.value)) }
-            .onFailure { AppLogger.warning(TAG, "fence on ${d.displayId}: ${it.message}") }
-    }
+    internal fun fenceNow(displayId: Int): Result<Int> = runCatching {
+        VScreenRemoteDisplay.fence(displayId, Control.epoch, agentMayAct(_state.value)).getOrThrow()
+    }.onFailure { AppLogger.warning(TAG, "fence on $displayId: ${it.techMessage()}") }
 
     fun beginTakeover(sessionId: String): Boolean {
         val s = _state.value
@@ -783,7 +934,7 @@ object BackgroundOperation {
         controlChange(agentAllowedAfter = false) { it.copy(takeoverSessionId = sessionId, userStopped = false, stoppedAt = 0L) }
         if (wasStopped) AppLogger.info(TAG, "user took over a stopped screen")
         clearParking(sessionId)
-        VScreenAwake.kick(tr("用户接管", "User takeover"))
+        VScreenAwake.kick("user takeover")
         return true
     }
 
@@ -834,7 +985,7 @@ object BackgroundOperation {
         if (ManualScreen.isManual(sid)) return
         appContext?.let { c -> com.kilon.agentvscreen.host.quiet("handback-event") {
             com.kilon.agentvscreen.api.EventHub.post(c, sid, "handback", what,
-                tr("用户把副屏交还给你了：先看一眼现在的画面再继续", "The user handed the screen back to you: look at it before going on"))
+                tr(S.background_operation_the_user_handed_the_screen))
         } }
     }
 
@@ -848,19 +999,19 @@ object BackgroundOperation {
      */
     fun closeWindow(): String {
         val s = _state.value
-        val owner = s.ownerSessionId ?: return tr("没有副屏", "No screen")
+        val owner = s.ownerSessionId ?: return tr(S.background_operation_no_screen)
         // 1.4.2: the user's own screen (opened from the app) closes when they close its window.
         if (ManualScreen.isManual(owner)) {
             _state.update { it.copy(windowHidden = false) }
-            ManualScreen.end { Control.bump(); releaseScreen(tr("你关闭了自己打开的副屏", "You closed the screen you opened")) }
-            return tr("副屏已关闭", "Screen closed")
+            ManualScreen.end { Control.bump(); releaseScreen(tr(S.background_operation_you_closed_the_screen_you)) }
+            return tr(S.background_operation_screen_closed)
         }
         val turnRunning = synchronized(lock) { owner in turns }
         if (s.userStopped || !turnRunning) {
             Control.bump()
-            releaseScreen(if (s.userStopped) tr("你从悬浮窗关闭了副屏（AI 仍处于停止状态）", "You closed the screen from the floating window (the AI is still stopped)") else tr("你从悬浮窗关闭了副屏", "You closed the screen from the floating window"))
+            releaseScreen(if (s.userStopped) tr(S.background_operation_you_closed_the_screen_from) else tr(S.background_operation_you_closed_the_screen_from_2))
             _state.update { it.copy(windowHidden = false) }
-            return if (s.userStopped) tr("副屏已关闭。AI 仍是停止状态：要让它继续，在通知里点“允许继续”", "Screen closed. The AI is still stopped: to let it go on, tap \"Allow again\" in the notification") else tr("副屏已关闭", "Screen closed")
+            return if (s.userStopped) tr(S.background_operation_screen_closed_the_ai_is) else tr(S.background_operation_screen_closed)
         }
         if (s.takeoverSessionId != null) {
             synchronized(lock) { oweReread(owner) }
@@ -871,7 +1022,7 @@ object BackgroundOperation {
         }
         _state.update { it.copy(windowHidden = true) }
         AppLogger.info(TAG, "window hidden by the user (AI keeps working)")
-        return tr("小窗已收起，AI 继续在后台工作。通知栏的“显示小窗”可以再打开", "Window hidden; the AI keeps working in the background. \"Show window\" in the notification brings it back")
+        return tr(S.background_operation_window_hidden_the_ai_keeps)
     }
 
     /** 1.1.6: bring the hidden window back (notification action, app home). */
@@ -884,10 +1035,7 @@ object BackgroundOperation {
     fun userStoppedMessage(): String {
         val at = _state.value.stoppedAt
         val whenText = if (at > 0) java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(java.util.Date(at)) + " " else ""
-        return tr("用户在 ${whenText}按了悬浮窗上的“停止 AI”，所以你的操作现在都会被拒绝（动作没有执行）。这是用户的安全开关，你解除不了，不要重试。" +
-            "请原样转告用户：要让我继续，下拉通知栏，在“已停止 AI”那条通知上点“允许继续”；也可以点悬浮窗上的“交还 AI”，或打开 Agent-VScreen 首页点“允许继续”。",
-            "The user pressed \"Stop AI\" on the floating window ${if (whenText.isNotEmpty()) "at $whenText" else ""}, so all your actions are refused now (nothing was done). This is the user's safety switch: you cannot lift it, don't retry. " +
-            "Tell the user exactly this: to let me go on, pull down the notifications and tap \"Allow again\" on the \"AI stopped\" notification; or tap \"Hand back\" on the floating window, or open Agent-VScreen and tap \"Allow again\" on its home page.")
+        return tr(S.background_operation_the_user_pressed_stop_ai, whenText, if (whenText.isNotEmpty()) "at $whenText" else "")
     }
 
     fun setTitle(sessionId: String, title: String?) {
@@ -911,14 +1059,14 @@ object BackgroundOperation {
 
     private fun acquireInner(sessionId: String?, create: Boolean, landscape: Boolean?, scale: Double): VScreenDisplay {
         val sid = sessionId?.takeIf { it.isNotEmpty() }
-            ?: throw ActionError("NO_SESSION", tr("没有会话（请求头 X-VScreen-Session）", "No session (header X-VScreen-Session)"))
+            ?: throw ActionError("NO_SESSION", tr(S.vscreen_act_no_session_header_x_vscreen))
         return acquireOwned(sid, create, landscape, scale).also { com.kilon.agentvscreen.host.Needs.got(sid) }
     }
 
     private fun acquireOwned(sid: String, create: Boolean, landscape: Boolean?, scale: Double): VScreenDisplay {
-        if (com.kilon.agentvscreen.host.ThermalGuard.locked) throw BackgroundOperation.ActionError("THERMAL_STOP", com.kilon.agentvscreen.host.ThermalGuard.reason())
+        if (com.kilon.agentvscreen.host.ThermalGuard.locked) com.kilon.agentvscreen.host.ThermalGuard.throwStopped()
         val s0 = _state.value
-        if (!s0.enabled) throw ActionError("DISABLED", tr("Agent-VScreen 的服务已被用户关闭。请用户打开 Agent-VScreen 点“启动服务”", "The user turned off the Agent-VScreen service. Ask the user to open Agent-VScreen and turn the service on"))
+        if (!s0.enabled) throw ActionError("DISABLED", tr(S.background_operation_the_user_turned_off_the))
         if (s0.connection != Connection.READY) {
             // 1.3: the service is on (checked above), so the user wants it working: connect now, whatever ended the last
             // connection (the user's stop is undone by turning the service back on; a lost Shizuku may be back). Before,
@@ -926,25 +1074,28 @@ object BackgroundOperation {
             // turned on again, and `launch` failed with NOT_CONNECTED although the guide says it builds the screen.
             val after = connect()
             if (after.connection != Connection.READY) {
-                throw ActionError("NOT_CONNECTED", tr("后台连接失败：${after.connectionError}。不会改为在主屏操作。", "Background connection failed: ${after.connectionError}. It will not fall back to the main screen."))
+                throw ActionError("NOT_CONNECTED", tr(S.background_operation_background_connection_failed_it_will, after.connectionError))
             }
         }
         synchronized(lock) {
-            if (com.kilon.agentvscreen.host.ThermalGuard.locked) throw BackgroundOperation.ActionError("THERMAL_STOP", com.kilon.agentvscreen.host.ThermalGuard.reason())
+            if (com.kilon.agentvscreen.host.ThermalGuard.locked) com.kilon.agentvscreen.host.ThermalGuard.throwStopped()
             val cur = display
             val s = _state.value
+            // Never let a revoked command adopt an idle screen (or recreate one) before its input check.
+            if (!Control.isUser() && Control.planned() < Control.epoch && sid !in turns)
+                throw ActionError("CONTROL_CHANGED", Control.message("CONTROL_CHANGED"))
             if (cur != null && !cur.released) {
                 if (s.ownerSessionId == sid) {
                     cancelIdleRelease()
                     if (s.idle) _state.update { it.copy(idle = false) }
+                    VScreenAwake.reconcile(tr(S.background_operation_resume_display))
                     return cur
                 }
                 val ownerBusy = s.ownerSessionId != null && s.ownerSessionId != sid && tasks.containsKey(s.ownerSessionId)
                 if (ownerBusy) throw busy(s.ownerSessionId, sid)
                 // 1.4.2-beta4: the user still holds the screen of a turn that ended: it is not idle, nobody takes it.
                 if (!TakeoverRules.mayAdoptIdle(s.takeoverSessionId, sid)) throw ActionError("USER_TAKEOVER",
-                    tr("用户正在接管副屏（之前是会话“${s.ownerSessionId ?: "?"}”的）。动作没有执行：停下来告诉用户，等用户交还后再用；不要反复重试",
-                        "The user is controlling the screen (it was session \"${s.ownerSessionId ?: "?"}\"'s). The action was not done: stop and tell the user, and use it once the user hands it back. Don't keep retrying"))
+                    tr(S.background_operation_the_user_is_controlling_the_3, s.ownerSessionId ?: "?"))
                 // The other session's screen is only idling (or its owner is gone): take it over
                 // as it is, page included. Never build a second screen next to it.
                 cancelIdleRelease()
@@ -952,14 +1103,15 @@ object BackgroundOperation {
                 if (!tasks.containsKey(sid)) tasks[sid] = TaskInfo(sid)
                 _state.update {
                     it.copy(ownerSessionId = sid, idle = false, takeoverSessionId = null,
-                        note = tr("接手了上一轮留下的副屏（display ${cur.displayId}）", "Took over the screen left by the last turn (display ${cur.displayId})"))
+                        note = tr(S.background_operation_took_over_the_screen_left, cur.displayId))
                 }
+                VScreenAwake.reconcile(tr(S.background_operation_take_over_display))
                 AppLogger.info(TAG, "session $sid took over idle display ${cur.displayId} from $prev")
                 return cur
             }
         }
         synchronized(lock) {
-            if (com.kilon.agentvscreen.host.ThermalGuard.locked) throw BackgroundOperation.ActionError("THERMAL_STOP", com.kilon.agentvscreen.host.ThermalGuard.reason())
+            if (com.kilon.agentvscreen.host.ThermalGuard.locked) com.kilon.agentvscreen.host.ThermalGuard.throwStopped()
             val cur = display
             val s = _state.value
             if (cur != null && !cur.released) {
@@ -968,8 +1120,12 @@ object BackgroundOperation {
             }
             // A previous process of this app may have left its screen in the Shizuku service: adopt it.
             if (!adoptTried) {
+                val existing = VScreenRemoteDisplay.list().getOrElse {
+                    displayServiceLost()
+                    AppLogger.warning(TAG, "list before adoption failed: ${it.techMessage()}")
+                    throw ActionError("NOT_CONNECTED", tr(S.background_operation_background_connection_failed_it_will, it.message))
+                }
                 adoptTried = true
-                val existing = VScreenRemoteDisplay.list().getOrNull().orEmpty()
                 // No screen survived a crash: settings saved for it are stale, put them back first.
                 if (existing.isEmpty()) runCatching { VScreenDownscale.restoreAll() }
                 existing.drop(1).forEach { runCatching { VScreenRemoteDisplay.release(it.displayId) } }
@@ -980,25 +1136,24 @@ object BackgroundOperation {
                 }?.let { d ->
                     display = d
                     setupGeometry(d)
-                    fenceNow(d)
+                    fenceNow(d.displayId)
                     if (!tasks.containsKey(sid)) tasks[sid] = TaskInfo(sid)
                     val prevPid = runCatching { prefs.getInt(K_HOST_PID, 0) }.getOrDefault(0)
-                    val why = tr("Agent-VScreen 进程重启过（${if (prevPid > 0) "原进程 $prevPid，" else ""}现进程 ${android.os.Process.myPid()}），" +
-                        "上一轮的任务已中断：副屏上的页面、计数和计划都可能和你记得的不一样",
-                        "The Agent-VScreen process restarted (${if (prevPid > 0) "old process $prevPid, " else ""}now ${android.os.Process.myPid()}); " +
-                        "the last turn's task was cut off: the page, counts and plan on the screen may differ from what you remember")
+                    val why = tr(S.background_operation_the_agent_vscreen_process_restarted, if (prevPid > 0) "原进程 $prevPid，" else "", android.os.Process.myPid(), if (prevPid > 0) "old process $prevPid, " else "")
                     tasks[sid]?.let { it.rereadRequired = true; it.rereadReason = why }
                     hostRestartNote = why
                     rememberHostPid()
                     _state.update {
                         it.copy(displayId = d.displayId, generation = d.generation, ownerSessionId = sid, idle = false,
-                            note = tr("接回了上次留下的副屏（$why）", "Picked up the screen left last time ($why)"))
+                            note = tr(S.background_operation_picked_up_the_screen_left, why))
                     }
+                    InputReach.invalidate(d.displayId)
+                    VScreenAwake.reconcile(tr(S.background_operation_adopted_display))
                     AppLogger.info(TAG, "adopted display ${d.displayId} for $sid")
                     return d
                 }
             }
-            if (!create) throw ActionError("NO_SCREEN", tr("当前没有后台副屏。先用 `vscreen launch <包名>` 打开应用（会自动建屏）", "There is no background screen. Open an app first with `vscreen launch <package>` (the screen is created automatically)"))
+            if (!create) throw ActionError("NO_SCREEN", tr(S.background_operation_there_is_no_background_screen))
             // 1.4.2-beta6: no new screen while the user has stopped the AI (before, one was built and then refused).
             Control.admitInput(checkPlan = false)
             val (w0, h0, dpi) = screenSizeFor(ctx(), scale)
@@ -1007,16 +1162,22 @@ object BackgroundOperation {
             val (w, h) = when (landscape) { true -> maxOf(w0, h0) to minOf(w0, h0); false -> minOf(w0, h0) to maxOf(w0, h0); null -> w0 to h0 }
             val d = VScreenDisplay.create(ctx(), "agent-vscreen-$sid".take(48), w, h, dpi).getOrElse {
                 _state.update { st -> st.copy(note = it.message) }
-                throw ActionError("CREATE_FAILED", it.message ?: tr("创建虚拟显示屏失败", "Creating the virtual display failed"))
+                throw ActionError("CREATE_FAILED", it.message ?: tr(S.background_operation_creating_the_virtual_display_failed))
+            }
+            if (!_state.value.enabled || com.kilon.agentvscreen.host.ThermalGuard.locked) {
+                runCatching { d.release() }
+                throw ActionError("DISABLED", tr(S.background_operation_the_user_turned_off_the))
             }
             display = d
             setupGeometry(d)
             rememberHostPid()
-            fenceNow(d)
+            if (d.shellOwned || VScreenRemoteDisplay.isConnected()) fenceNow(d.displayId)
             if (!tasks.containsKey(sid)) tasks[sid] = TaskInfo(sid)
             _state.update {
                 it.copy(displayId = d.displayId, generation = d.generation, ownerSessionId = sid, idle = false, note = null)
             }
+            InputReach.invalidate(d.displayId)
+            VScreenAwake.reconcile(tr(S.background_operation_created_display))
             // Keyboard must never pop up on the user's screen for this display.
             val ime = runCatching { VScreenShell.hideImeOn(ctx(), d.displayId) }.getOrNull()
             if (ime != null && !ime.ok) AppLogger.warning(TAG, ime.message)
@@ -1093,7 +1254,7 @@ object BackgroundOperation {
             if (decision != "keep") { d.requestFreshFrame(); d.onGeometryChanged?.invoke() }
             lastCalibration = org.json.JSONObject().put("rotation", rot * 90).put("score_current", sCur).put("score_flipped", sFlip)
                 .put("score_unturned", sRaw).put("decision", decision).put("turn_now", d.bufferTurn)
-                .put("note", if (best < 6) tr("画面上可读的文字太少，暂按默认方向；有文字后会再校准，或用 screen rotate 固定", "Too little readable text on the screen, so the default orientation is used for now; it is re-checked once there is text, or fix it with screen rotate") else tr("按可读文字量选择方向", "Orientation chosen by the amount of readable text"))
+                .put("note", if (best < 6) tr(S.background_operation_too_little_readable_text_on) else tr(S.background_operation_orientation_chosen_by_the_amount))
             AppLogger.info(TAG, "orientation check display ${d.displayId}: $lastCalibration")
         } finally { cur.recycle() }
     }
@@ -1134,7 +1295,7 @@ object BackgroundOperation {
         if (!::prefs.isInitialized) return
         if (v == null || v == "phone" || v == "reset") prefs.edit().remove(K_SCREEN_SIZE).apply()
         else prefs.edit().putString(K_SCREEN_SIZE, v).apply()
-        if (sessionId != null && _state.value.ownerSessionId == sessionId) releaseScreen(tr("副屏尺寸改为 ${v ?: "跟随手机"}，下次 launch 时按新尺寸重建", "Screen size set to ${v ?: "follow the phone"}; the next launch rebuilds it at that size"))
+        if (sessionId != null && _state.value.ownerSessionId == sessionId) releaseScreen(tr(S.background_operation_screen_size_set_to_the, v ?: "跟随手机", v ?: "follow the phone"))
     }
 
     /** Set by the transport: when the owner's turn ends ("它的上一条命令 40 秒前结束，再安静 2 分 20 秒自动让出"). */
@@ -1147,13 +1308,12 @@ object BackgroundOperation {
 
     private fun busyError(owner: String?): ActionError = if (ManualScreen.isManual(owner)) ActionError("BUSY",
         data = org.json.JSONObject().put("owner", "user").put("frees_in_s", org.json.JSONObject.NULL),
-        message = tr("用户正在副屏上手动用应用（自己打开的）。等用户交还副屏后再用；不要催，也不要换别的办法绕开",
-            "The user is using an app on the background screen themselves (they opened it). Wait until they hand the screen back; don't press them or work around it")) else ActionError("BUSY",
+        message = tr(S.background_operation_the_user_is_using_an)) else ActionError("BUSY",
         data = org.json.JSONObject().put("owner", owner ?: org.json.JSONObject.NULL)
             .put("frees_in_s", owner?.let { ownerFreesInMs(it) }?.let { (it + 999) / 1000 } ?: org.json.JSONObject.NULL),
         message =
-        tr("副屏现在归会话“${owner ?: "?"}”", "The screen belongs to session \"${owner ?: "?"}\"") + (owner?.let { describeOwner(it) } ?: "") +
-            tr("。要现在接手：在那个会话执行 vscreen done（结束它这一轮，页面留着给你接手）或 vscreen release（关掉副屏）", ". To take it now: in that session run vscreen done (ends its turn, leaves the page for you) or vscreen release (closes the screen)"))
+        tr(S.background_operation_the_screen_belongs_to_session, owner ?: "?") + (owner?.let { describeOwner(it) } ?: "") +
+            tr(S.background_operation_to_take_it_now_in))
 
     /** True when the screen was built landscape (wider than tall) before any rotation. */
     fun nativeLandscape(d: VScreenDisplay): Boolean = d.physWidth > d.physHeight
@@ -1164,7 +1324,7 @@ object BackgroundOperation {
      * surface sized for the old orientation (content cut off on the right/bottom, or squeezed).
      */
     fun rebuild(sessionId: String?, landscape: Boolean, scale: Double = 1.0, reason: String? = null): VScreenDisplay {
-        val sid = sessionId?.takeIf { it.isNotEmpty() } ?: throw ActionError("NO_SESSION", tr("没有会话（请求头 X-VScreen-Session）", "No session (header X-VScreen-Session)"))
+        val sid = sessionId?.takeIf { it.isNotEmpty() } ?: throw ActionError("NO_SESSION", tr(S.vscreen_act_no_session_header_x_vscreen))
         // 1.4.2-beta6: a rebuild closes the app on the screen and releases it: never while the user holds the screen or
         // has stopped the AI. Before, `launch` rebuilt (for the app's orientation) before any of those checks.
         Control.admitInput(checkPlan = false)
@@ -1173,7 +1333,7 @@ object BackgroundOperation {
             if (display != null && s.ownerSessionId != null && s.ownerSessionId != sid && tasks.containsKey(s.ownerSessionId))
                 throw busy(s.ownerSessionId, sid)
         }
-        releaseScreen(reason ?: if (landscape) tr("按横屏重建副屏（应用横屏运行，避免旋转导致画面溢出/拉伸）", "Rebuilt the screen in landscape (the app runs landscape; avoids overflow / stretching from rotation)") else tr("按竖屏重建副屏", "Rebuilt the screen in portrait"))
+        releaseScreen(reason ?: if (landscape) tr(S.background_operation_rebuilt_the_screen_in_landscape) else tr(S.background_operation_rebuilt_the_screen_in_portrait))
         return acquire(sid, create = true, landscape = landscape, scale = scale)
     }
 
@@ -1216,9 +1376,10 @@ object BackgroundOperation {
         describe: String,
         freshPage: Boolean = false,
         allowParked: Boolean = freshPage,
+        recordAction: Boolean = true,
         block: (VScreenDisplay) -> T,
     ): T {
-        val sid = sessionId ?: throw ActionError("NO_SESSION", tr("没有会话（请求头 X-VScreen-Session）", "No session (header X-VScreen-Session)"))
+        val sid = sessionId ?: throw ActionError("NO_SESSION", tr(S.vscreen_act_no_session_header_x_vscreen))
         // 1.2: what the screen is in right now is one derived value (ScreenPhase), and whether an action may run in
         // it is one table (ScreenPhase.refusal), instead of a chain of flag checks in every caller.
         // 1.4.2-beta6: the user's own commands (ManualScreen) are not the agent's: no Stop, no takeover wait.
@@ -1238,9 +1399,12 @@ object BackgroundOperation {
         if (!isRead) actionStarted[d.displayId] = startedMs
         if (d.shellOwned) runCatching { VScreenRemoteDisplay.touch(d.displayId) }
         if (expectedGeneration != null && expectedGeneration != d.generation) {
-            throw ActionError("STALE_SCREEN", tr("这个操作是针对旧副屏（第 $expectedGeneration 代）规划的，当前是第 ${d.generation} 代。", "This action was planned for an older screen (generation $expectedGeneration); the current one is generation ${d.generation}."))
+            throw ActionError("STALE_SCREEN", tr(S.background_operation_this_action_was_planned_for, expectedGeneration, d.generation))
         }
         val task = synchronized(lock) {
+            // Handover may have finished the turn while acquire/remote touch was in progress.
+            if (_state.value.ownerSessionId != sid || (!user && !isRead && plan < Control.epoch))
+                throw ActionError("CONTROL_CHANGED", Control.message("CONTROL_CHANGED"))
             tasks.getOrPut(sid) { TaskInfo(sid) }.also { t ->
                 // 1.4.2-beta4: a re-read owed from between turns applies to a task made without onTaskStarted too.
                 if (rereadOwed.owes(sid)) { t.rereadRequired = true; t.rereadReason = rereadOwed.settle(sid) ?: t.rereadReason }
@@ -1252,15 +1416,15 @@ object BackgroundOperation {
             // screen), so collect, stop and handoff out kept answering REREAD_REQUIRED for ever and the agent ended up
             // rebuilding the screen. The refused command's reply carries the code; the agent's next command runs.
             synchronized(lock) { task.rereadRequired = false; task.rereadReason = null }
-            if (why != null) throw ActionError("HOST_RESTARTED", tr("$why。动作没有执行：看清现在的画面再继续，不要假设上一轮的步骤已经完成", "$why. The action was not done: look at the screen now before going on, and don't assume the last turn's steps were completed"))
-            throw ActionError("REREAD_REQUIRED", tr("用户刚接管过副屏，页面可能已变化。动作没有执行：先 act（不带步骤）看一眼现在的画面，再重发", "The user just took over the screen and the page may have changed. The action was not done: look first with act (no steps), then send it again"))
+            if (why != null) throw ActionError("HOST_RESTARTED", tr(S.background_operation_the_action_was_not_done, why))
+            throw ActionError("REREAD_REQUIRED", tr(S.background_operation_the_user_just_took_over))
         }
         runCatching { ensureUpright(d) }.onFailure { AppLogger.warning(TAG, "orientation check failed: ${it.message}") }
         // 1.4.0-beta14 (test: collect stopped after one screen while the screen had gone to sleep): every command on
         // the screen wakes it first, here, not only the ones that remembered to (act, look).
         VScreenAwake.ensure(d)
         // v27 IME guard: the system focus (and with it the keyboard) belongs to the user's screen.
-        val focus0 = if (!isRead && !describe.startsWith(tr("接力", "Relay"))) focusedNow() else null
+        val focus0 = if (!isRead && !describe.startsWith(tr(S.background_operation_relay))) focusedNow() else null
         _state.update { it.copy(operating = true, action = describe.take(24)) }
         val tStart = SystemClock.elapsedRealtime()
         try {
@@ -1271,16 +1435,16 @@ object BackgroundOperation {
             }
             // A read, or an action that starts a new page (launch), leaves nothing stale to re-read.
             if (isRead || freshPage) { task.rereadRequired = false; task.rereadReason = null }
-            logAction(LogEntry(System.currentTimeMillis(), sid, d.generation, describe, true, null, null, null,
+            if (recordAction) logAction(LogEntry(System.currentTimeMillis(), sid, d.generation, describe, true, null, null, null,
                 SystemClock.elapsedRealtime() - tStart, isRead), d.displayId, startedMs)
             return result
         } catch (e: ActionError) {
-            logAction(LogEntry(System.currentTimeMillis(), sid, d.generation, describe, false, e.code, null, e.message?.take(200),
+            if (recordAction) logAction(LogEntry(System.currentTimeMillis(), sid, d.generation, describe, false, e.code, null, e.message?.take(200),
                 SystemClock.elapsedRealtime() - tStart, isRead), d.displayId, startedMs)
             throw e
         } finally {
             if (focus0 != null) runCatching { guardFocus(focus0, d.displayId) }
-            Handler(Looper.getMainLooper()).postDelayed({ _state.update { it.copy(operating = false) } }, 600)
+            mainHandler.postDelayed({ _state.update { if (it.ownerSessionId == sid) it.copy(operating = false) else it } }, 600)
         }
     }
 
@@ -1303,7 +1467,7 @@ object BackgroundOperation {
         if (before.first != 0 || before.second < 0) return
         val now = focusedNow() ?: return
         if (now.first != displayId) return
-        val ok = VScreenRemoteDisplay.focusTask(before.second).getOrNull() == true && focusedNow()?.first == 0
+        val ok = VScreenRemoteDisplay.restoreMainFocus(displayId, before.second).getOrNull() == true && focusedNow()?.first == 0
         if (ok) focusRestores++ else focusRestoreFailures++
         AppLogger.info(TAG, "ime guard: focus moved to display $displayId, restored=$ok")
     }
@@ -1315,7 +1479,7 @@ object BackgroundOperation {
         while (_state.value.takeoverSessionId == sessionId) {
             waited = true
             if (SystemClock.elapsedRealtime() > deadline) {
-                throw ActionError("USER_TAKEOVER", tr("用户正在接管副屏（已等 15 秒）。动作没有执行：停下来告诉用户，等用户点“交还”或告诉你继续，再重发；不要反复重试", "The user is controlling the screen (waited 15 s). The action was not done: stop and tell the user; send it again once the user taps \"Hand back\" or tells you to go on. Don't keep retrying"))
+                throw ActionError("USER_TAKEOVER", tr(S.background_operation_the_user_is_controlling_the_4))
             }
             Thread.sleep(300)
         }
@@ -1323,7 +1487,7 @@ object BackgroundOperation {
         // re-read. Before, it was refused too, so even the "look first" the error asked for failed once more.
         if (TakeoverRules.refuseAfterWait(waited, isRead, freshPage)) {
             acknowledgeReread(sessionId)
-            throw ActionError("REREAD_REQUIRED", tr("用户已交还副屏。页面可能已变化：这次没有执行，先 act（不带步骤）看一眼再继续。", "The user handed the screen back. The page may have changed: this was not done; look first with act (no steps), then go on."))
+            throw ActionError("REREAD_REQUIRED", tr(S.background_operation_the_user_handed_the_screen_2))
         }
     }
 
@@ -1339,10 +1503,10 @@ object BackgroundOperation {
     }
 
     fun Privilege.label(): String = when (this) {
-        Privilege.NOT_INSTALLED -> tr("未安装", "not installed")
-        Privilege.NOT_RUNNING -> tr("服务未启动", "service not running")
-        Privilege.NOT_AUTHORIZED -> tr("未授权", "not granted")
-        Privilege.READY -> tr("已连接且已授权", "connected and granted")
+        Privilege.NOT_INSTALLED -> tr(S.background_operation_not_installed)
+        Privilege.NOT_RUNNING -> tr(S.background_operation_service_not_running)
+        Privilege.NOT_AUTHORIZED -> tr(S.background_operation_not_granted)
+        Privilege.READY -> tr(S.background_operation_connected_and_granted)
     }
 
     /** The live screen for the preview of [sessionId], or null. */

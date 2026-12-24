@@ -27,6 +27,7 @@ class VScreenApp : Application() {
         RateNotice.init(this)
         StrongConfirm.init(this)
         StrongConfirm.migrateIfNeeded(this, com.kilon.agentvscreen.api.Tokens.list.value)
+        Tailnet.init(this)
         PublicAccess.init(this)
         com.kilon.agentvscreen.core.TaskLog.init(this)
         com.kilon.agentvscreen.api.EventHub.init(this)
@@ -76,6 +77,7 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         if (Prefs.serviceOn(context)) HostService.start(context)
+        HostService.healServer(context, intent.action ?: "boot")
         quiet("wake-arm-boot") { Wake.arm(context.applicationContext) }
     }
 }
