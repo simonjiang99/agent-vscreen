@@ -235,6 +235,26 @@ class LiveShotTest {
                 com.kilon.agentvscreen.host.UserAsk.create(app, com.kilon.agentvscreen.host.UserAsk.Kind.CONFIRM, "live-shot", "把这条消息发给妈妈吗？", "") }
             shoot("live-session-asks", session(working.copy(phase = Live.Phase.ASKING, voice = false, mic = false)))
             com.kilon.agentvscreen.host.UserAsk.reset()
+            // The connection has ended, the conversation has not: with the screen still there, without it, and broken off.
+            val told = listOf(say("打开系统设置，看看还剩多少存储空间"), hear("还剩 154.23 GB，应用占得最多"), spoken.copy(id = null), hear("最大的是相册，26 GB"),
+                spoken.copy(id = null, text = "那把相册里的截图都找出来"), hear("找到 312 张截图，一共 1.4 GB。要我选中它们吗？"))
+            shoot("live-paused-screen", session(Live.State(id = 1, parked = true, lines = told)))
+            session.value = Live.State(id = 1, parked = true, lines = told)
+            shoot("live-paused", page())
+            session.value = Live.State(id = 1, parked = true, lines = told.take(3), fault = com.kilon.agentvscreen.live.LiveFault(com.kilon.agentvscreen.live.LiveFault.Kind.NETWORK, "WebRTC connection"))
+            shoot("live-broken-off", page())
+            org.robolectric.RuntimeEnvironment.setQualifiers("w891dp-h500dp-notnight-xhdpi")
+            session.value = Live.State(id = 1, parked = true, lines = told)
+            shoot("live-paused-wide", page())
+            org.robolectric.RuntimeEnvironment.setQualifiers("w411dp-h891dp-notnight-xhdpi")
+            session.value = Live.State()
+            shoot("live-agent-task", session(working.copy(voice = false, mic = false, lines = listOf(Live.Line(Live.Who.USER, "找最便宜的降噪耳机，报名字和价格", by = "Claude"), hear("正在按价格排序")))))
+            val history = Robolectric.buildActivity(androidx.activity.ComponentActivity::class.java).setup().get().also { h -> h.setContent { Hosted { LiveHistoryPage() } } }
+            shoot("live-history-again", history)
+            history.window.decorView.let { v ->
+                for ((t, act) in listOf(0L to android.view.MotionEvent.ACTION_DOWN, 40L to android.view.MotionEvent.ACTION_UP)) v.dispatchTouchEvent(android.view.MotionEvent.obtain(0L, t, act, 300f, 420f, 0))
+            }
+            shoot("live-history-open", history)
             com.kilon.agentvscreen.I18n.choice = lang0
             session.value = Live.State(Live.Phase.STARTING, lines = listOf(say("打开系统设置")), since = 0L)
             shoot("live-starting", page())
@@ -465,5 +485,55 @@ class TeachReviewShotTest {
         val b = Bitmap.createBitmap(v.width, v.height, Bitmap.Config.ARGB_8888)
         v.draw(Canvas(b))
         FileOutputStream(File(out, "teach-review-routine.png")).use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+}
+
+/** The main pages and the update sheet in each language of AVS_SHOT_LANGS ("fr,ru"), to look for cut-off words. */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(application = android.app.Application::class, qualifiers = "w360dp-h800dp-xhdpi")
+class LanguageShotTest {
+    @Test fun pages() {
+        val out = System.getenv("AVS_SHOTS") ?: return
+        val langs = System.getenv("AVS_SHOT_LANGS")?.split(',') ?: return
+        animateLook = false; Glass.blurOk = false
+        val app = org.robolectric.RuntimeEnvironment.getApplication()
+        com.kilon.agentvscreen.host.AppLogger.init(app)
+        com.kilon.agentvscreen.api.ApiConfig.init(app)
+        com.kilon.agentvscreen.Changes.markSeen(app)
+        runCatching { com.kilon.agentvscreen.core.BackgroundOperation.init(app) }
+        fun shoot(name: String, page: String?) {
+            val a = Robolectric.buildActivity(MainActivity::class.java, android.content.Intent().apply { page?.let { putExtra(MainActivity.EXTRA_PAGE, it) } }).setup().get()
+            repeat(30) { ShadowLooper.idleMainLooper(); Thread.sleep(30) }
+            val v = a.window.decorView
+            val b = Bitmap.createBitmap(v.width, v.height, Bitmap.Config.ARGB_8888)
+            v.draw(Canvas(b))
+            FileOutputStream(File(out, "$name.png")).use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            a.finish()
+        }
+        val was = com.kilon.agentvscreen.I18n.choice
+        try {
+            for (l in langs) {
+                com.kilon.agentvscreen.I18n.choice = com.kilon.agentvscreen.I18n.Lang.entries.first { it.key == l }
+                for (page in listOf("SETTINGS", "CONNECT", "LIVE", "SETUP", "LIFECYCLE", "LANGUAGE")) shoot("$l-${page.lowercase()}", page)
+                com.kilon.agentvscreen.host.Updates.newer.value = com.kilon.agentvscreen.host.Updates.Release("2.1.1-beta6", "", com.kilon.agentvscreen.host.Updates.since(
+                    File("../docs/CHANGELOG${if (com.kilon.agentvscreen.I18n.en) "" else ".zh-CN"}.md").readText(), "2.1.1-beta3", "2.1.1-beta5"), "", "https://x/a.apk", true, 65_095_191L)
+                shoot("$l-home", null)
+                UpdateSheetHost.open.value = true
+                shoot("$l-update", null)
+                if (l == langs.first()) {
+                    @Suppress("UNCHECKED_CAST")
+                    val states = com.kilon.agentvscreen.host.Downloads.javaClass.getDeclaredField("_states").apply { isAccessible = true }.get(null) as kotlinx.coroutines.flow.MutableStateFlow<Map<String, com.kilon.agentvscreen.host.Downloads.State>>
+                    fun at(s: com.kilon.agentvscreen.host.Downloads.State) { states.value = mapOf("update-2.1.1-beta6" to s, "icon-model" to s) }
+                    at(com.kilon.agentvscreen.host.Downloads.State.Connecting); shoot("$l-update-connecting", null)
+                    at(com.kilon.agentvscreen.host.Downloads.State.Loading(24_600_000L, 65_095_191L, 3_400_000L)); shoot("$l-update-loading", null)
+                    UpdateSheetHost.open.value = false; shoot("$l-home-loading", null); shoot("$l-settings-loading", "SETTINGS"); UpdateSheetHost.open.value = true
+                    at(com.kilon.agentvscreen.host.Downloads.State.Failed(com.kilon.agentvscreen.tr(com.kilon.agentvscreen.S.update_broke_off, "HTTP 503"))); shoot("$l-update-failed", null)
+                    at(com.kilon.agentvscreen.host.Downloads.State.Done); shoot("$l-update-ready", null)
+                    states.value = emptyMap()
+                }
+                UpdateSheetHost.open.value = false; com.kilon.agentvscreen.host.Updates.newer.value = null
+            }
+        } finally { com.kilon.agentvscreen.I18n.choice = was }
     }
 }

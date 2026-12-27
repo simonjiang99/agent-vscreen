@@ -12,7 +12,7 @@
 
 安卓手机上的**后台副屏**，手机、电脑或云端的 AI agent 都能用。
 
-中文 · [English](README.md) · [日本語](README.ja.md) · [Español](README.es.md)
+中文 · [繁體中文](README.zh-TW.md) · [English](README.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Français](README.fr.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md)
 
 <sub>需要其他语言？[开个 issue](https://github.com/kilolonion/agent-vscreen/issues/new?title=Translation%20request%3A%20) 告诉我们，会在后续版本加上。</sub>
 
@@ -22,7 +22,7 @@
 Agent-VScreen 在一块看不见的虚拟屏上打开和操作别的应用，你的主屏照常用，不会被打断；屏幕上只有一个悬浮小窗，让你看到 AI 在做什么，随时可以接管或叫停。不绑定任何模型或客户端，支持命令行 `vscreen`、MCP 与 HTTP。
 
 <!-- version:start -->
-- `main` 分支版本：2.1.1-beta3（versionCode 117） · [最新正式版 APK](https://github.com/kilolonion/agent-vscreen/releases/latest) · [全部版本 / 测试版](https://github.com/kilolonion/agent-vscreen/releases)
+- `main` 分支版本：2.1.1-beta7（versionCode 121） · [最新正式版 APK](https://github.com/kilolonion/agent-vscreen/releases/latest) · [全部版本 / 测试版](https://github.com/kilolonion/agent-vscreen/releases)
 <!-- version:end -->
 - 环境：Android 11+（arm64，推荐 Android 14+） · 包名 `com.kilon.agentvscreen` · 特权：[Shizuku](https://shizuku.rikka.app/) / 兼容分支或 Root
 
@@ -33,7 +33,7 @@ Agent-VScreen 在一块看不见的虚拟屏上打开和操作别的应用，你
 - **随时接管与协作**：悬浮窗边框色标明当前控制权，长按 0.5 秒接管或一键叫停；支持请用户指点（`ask`）、亲手演示存为可复现步骤（`teach`）及密码步骤交回主屏（`handoff`）。
 - **细粒度权限与强确认**：每个 agent 独立令牌与六行权限表（只看 / 稳妥 / 省心 / 全权），应用可设禁止或只读，付款与高风险操作须经手机端独立强确认页生物识别/PIN 放行。
 - **不绑模型与框架**：任何支持 CLI、MCP 或 HTTP 的 agent 都能直接使用，App 不替它们调用任何大模型。
-- **实时操控**（实验性）：用 ChatGPT 登录，让 OpenAI Skydive 把副屏当视频看着并实时操作，可以打字，也可以边说边改口。需要 ChatGPT Pro 或 Business Premium（欧洲经济区、英国和瑞士的 Pro 除外）。它走的是未公开接口，随时可能失效；只有会话进行时，副屏画面（和你的语音）才会发给 OpenAI。
+- **实时操控**（实验性）：用 ChatGPT 登录，让 OpenAI Skydive 把副屏当视频看着并实时操作，可以打字，也可以边说边改口。需要 ChatGPT Pro 或 Business Premium（欧洲经济区、英国和瑞士的 Pro 除外）。它走的是未公开接口，随时可能失效；只有会话进行时，副屏画面（和你的语音）才会发给 OpenAI。以前的对话可以接着聊，你的 agent 也能把整件事交给它做（`vscreen live`）。
 
 <p align="center"><img src="docs/control.png" width="860" alt="按住悬浮窗接管副屏，点一下交还给 agent，每个 agent 能做什么由你设定"></p>
 
@@ -53,7 +53,7 @@ Agent-VScreen 在一块看不见的虚拟屏上打开和操作别的应用，你
 
 1. 下载并安装 APK，打开 Agent-VScreen。
 2. 在 **首次配置** 中选择权限来源：
-   - **Shizuku / 兼容分支（默认）**：先启动 Shizuku（或 Sui、AXManager 等 `API_V23` 兼容分支），点击 **授权**；手机重启后需重新启动服务。
+   - **Shizuku / 兼容分支（默认）**：先启动 Shizuku（或 Sui、AXManager 等 `API_V23` 兼容分支），点击 **授权 Shizuku**；手机重启后需重新启动服务。
    - **Root**：已 root 手机（或 Android 17+ 官方 Shizuku 受限时）点击 **改用 Root（无需 Shizuku）** 并允许授权，无需安装 Shizuku。
 3. 点击 **自动开启** 完成悬浮窗、通知、只读无障碍与电池白名单配置；国产系统建议顺手在系统后台管理中允许自启动与后台活动。
 
@@ -75,7 +75,7 @@ apksigner verify --print-certs downloaded.apk
 
 ### 2. 接入 agent
 
-在 App 底部 **接入 › 新建接入** 中按向导选择运行位置与连接方式，点击 **复制给 agent 的话** 原样发给它即可。新令牌默认长期有效，也可选 30 天、7 天、1 天；命令行、HTTP 与 Operit 还可选 **10 分钟一次性接入码（`avc_...`）**，让令牌不进聊天记录和命令历史；复制凭证时自动标记系统敏感剪贴板隐藏预览。
+在 App 底部 **接入 › 接入新的 agent** 中按向导选择运行位置与连接方式，点击 **复制接入消息** 原样发给它即可。新令牌默认长期有效，也可选 30 天、7 天、1 天；命令行、HTTP 与 Operit 还可选 **10 分钟一次性接入码（`avc_...`）**，让令牌不进聊天记录和命令历史；复制凭证时自动标记系统敏感剪贴板隐藏预览。
 
 <p align="center"><img src="docs/connect.png" width="860" alt="手机、电脑或云端的 agent 接入 Agent-VScreen，在你的主屏旁边得到一块自己的副屏"></p>
 <p align="center"><sub>同一条安装命令，Minis、Eta、RikkaHub、Muse 均可接入。</sub></p>
@@ -110,6 +110,6 @@ echo "sdk.dir=/path/to/android-sdk" > local.properties
 
 MIT。内置 OCR 模型（`app/src/main/assets/vscreen-ocr/`）来自 PaddleOCR（Apache-2.0）；可选无字图标检测模型（`app/src/main/assets/vscreen-detector/model.onnx` 及 [agent-vscreen-models](https://github.com/kilolonion/agent-vscreen-models)）为独立 AGPL-3.0 数据文件，仅在用户同意后启用。
 
-实时操控使用 [WebRTC](https://webrtc.org)（BSD-3-Clause），由 [webrtc-sdk](https://github.com/webrtc-sdk/android)（MIT）打包；Skydive 协议参考了开源客户端 [joyride-2.0](https://github.com/xy-byt/joyride-2.0)、[Skydive-Android](https://github.com/Whom001x/Skydive-Android) 与 [skyphone](https://github.com/qybaihe/skyphone)（均为 MIT）。
+实时操控使用 [WebRTC](https://webrtc.org)（BSD-3-Clause），由 [webrtc-sdk](https://github.com/webrtc-sdk/android)（MIT）打包；Skydive 协议参考了开源客户端 [joyride-2.0](https://github.com/xy-byt/joyride-2.0)、[Skydive-Android](https://github.com/Whom001x/Skydive-Android)、[skyphone](https://github.com/qybaihe/skyphone)、[skydive-linux-niri-dms](https://github.com/lihaoze123/skydive-linux-niri-dms)、[freefall](https://github.com/colonelpanic8/freefall) 与 [ripcord](https://github.com/INotSleep/ripcord)（均为 MIT）。
 
 致谢：[LINUX DO](https://linux.do) · [OpenMinis](https://github.com/OpenMinis)

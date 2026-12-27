@@ -2,6 +2,45 @@
 
 Full release history follows newest first. See also [GitHub Releases](https://github.com/kilolonion/agent-vscreen/releases) and [中文版本记录](CHANGELOG.zh-CN.md).
 
+## 2.1.1-beta7 (versionCode 121)
+
+Fixes the background screen staying black while the phone is off and update checks that stopped at an older version, and supports kernel-mode Tailscale. The signature is unchanged: install over 2.1.0 or an earlier beta.
+
+- **"Wake when needed" works for the picture too** (#158, reported by [wuli2291-netizen](https://github.com/wuli2291-netizen); thank you). On later releases of Android 15 and on 16, a background screen that the system gives no display group of its own goes to sleep with the phone, and an app opened then showed nothing but black. The setting used to light the phone only when touch was blocked; now it does so when there is no picture, too, up to the lock screen and within the same limits on frequency and heat. Keeping a task alive or watching a page never lights the phone, so a screen you turned off stays off.
+- **The background screen takes touches again after the phone has been off for a while.** On Android 13, 14 and the first releases of 15 it went on drawing, but the system dropped every touch on it, and those versions have no call to wake one screen. A wake lock bound to the background screen now does it, and the main screen stays off.
+- `launch` says when the background screen had to be woken, and when it still sleeps, why and which setting helps.
+- **Checking for updates always finds the newest version.** Once a new version had been found, Check for updates only opened that one again, most visibly after downloading a version without installing it. Now it asks every time, and a newer version takes the place of the older one and its package. The quiet check when the app is opened runs at most once an hour instead of once a day, and opening the notes from the home page checks again too.
+- **Skip a version**, whether it is not downloaded yet, downloaded, or failed to. The home page stays quiet about that version and tells of the next one.
+- **Kernel-mode Tailscale** (#156, #159 by [vifdiwxfs](https://github.com/vifdiwxfs)): System Tailscale mode now finds the `tailscale0` interface that `tailscaled` makes on a rooted phone. Only a point-to-point interface of exactly that name counts; request signing, the device list and lockout for remote access are unchanged.
+
+## 2.1.1-beta6 (versionCode 120)
+
+Six more languages, updates inside the app, and safer connections on the phone. The signature is unchanged: install over 2.1.0 or an earlier beta.
+
+- **Six more languages**: Traditional Chinese, Korean, French, Brazilian Portuguese, Russian and Indonesian. Phones set to Taiwan, Hong Kong or Macau follow the system into Traditional Chinese. The language is chosen on a page of its own. The Indonesian texts began as a translation by [itzmarr](https://github.com/itzmarr); thank you.
+- **Update inside the app.** The home page tells of a new version, with the notes of every version in between, in Chinese or English. The package is downloaded in the app, its SHA-256, name, version and signature are checked, and Android's installer takes over; nothing is installed silently. This needs the permission to install apps, which Android asks for the first time.
+- **Downloads go on in the background.** Updates and the large icon model share one downloader. It shows its progress in the notification shade, goes on where it stopped, and tries several routes at once, also as the shell when your VPN leaves this app out. Opening the notes already makes the connection, so Update begins soon after the tap (0.4 s instead of 17.9 s on the same network).
+- **Security.** Before the privileged service hands a local request to the app, whoever receives it must now answer a random question with the app's key. One fixed byte was enough before, so a malicious app on the phone could have taken the internal port while this app was not running and received requests with their access tokens. The forwarding for public MCP is protected the same way. We know of no case where this was used; if you had apps you do not trust on the phone, renew your tokens on the Tokens page.
+- Fixed: a long status at the top of the home page ran under the power button. "App sound" said the opposite of what it does and is now "Mute apps".
+- The icon model no longer lists ModelScope and Hugging Face, which never had the files.
+
+## 2.1.1-beta5 (versionCode 119)
+
+Fixes Skydive not starting on some phones in beta3 and beta4. The signature is unchanged: install over any earlier version.
+
+- **Skydive begins on an empty background screen again (#157).** With no app there it opens its own app list first. The privileged service's list of allowed commands knew that page only by its full name, not by the short one that is sent, and refused it with "cannot start own package on non-0 display". This concerned Root, and phones where Shizuku does not run commands itself and the privileged service does. Thanks to [vifdiwxfs](https://github.com/vifdiwxfs) for finding and fixing it.
+
+## 2.1.1-beta4 (versionCode 118)
+
+Conversations with Skydive no longer break off, it remembers and goes on with earlier ones, and agents can give it tasks. The signature is unchanged: install over 2.1.0 or an earlier beta.
+
+- **Skydive no longer drops you back to its start page in the middle of a conversation.** A written session ended after 60 idle seconds and took the page with it, and the moment in which the background screen is rebuilt for a landscape app could pass for you closing it. An idle disconnect, a dropped connection, the other side closing or Stop now leave you in the conversation, which says "Paused" or why it broke off, and goes on with what you say next. The back arrow leaves it. It is still there after the system has killed the app.
+- **Skydive remembers what was said.** It leaves its memory with the client, and we did not keep it, so after a reconnect it often could not see the conversation. Each conversation's memory is now kept on the phone, given back with the next connection, and deleted with the session. When the service does not take it, the text of the conversation goes along instead.
+- **Go on with an earlier conversation.** Continue in the session list takes the place of Do it again, and brings the memory of that conversation back.
+- **Spoken words have text.** A voice bubble shows the words once Skydive has understood them.
+- **Agents can give Skydive tasks.** New command `vscreen live "<task>"`: hand over the whole job and get the result back; `--more` adds to it or goes on in the same conversation, `stop` ends it. The task shows on the Skydive page with the agent's name. It runs under that agent's own permissions, never joins a conversation of yours, and lifts neither your Stop nor your takeover. "Let agents give it tasks" on the Skydive page turns it off.
+- Fixed: the service refused our reports of steps that did not work out, and the model kept waiting for them. Its question before a decisive step was never shown. The last words it had not shown yet when it finished are no longer lost.
+
 ## 2.1.1-beta3 (versionCode 117)
 
 Adds realtime control (experimental) and the fixes of a full security review. The signature is unchanged: install over 2.1.0 or an earlier beta.

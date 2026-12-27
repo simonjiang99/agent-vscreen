@@ -380,6 +380,10 @@ object BackgroundOperation {
         wakeNote = null; display?.takeIf { it.displayId == displayId }?.resumeText(n.second)
     }
 
+    /** What had to be done to wake the sleeping screen for the command that runs now, or why it still sleeps: for its reply. */
+    @Volatile private var awakeNote: Pair<Int, String>? = null
+    fun takeAwakeNote(displayId: Int): String? = awakeNote?.takeIf { it.first == displayId }?.second.also { awakeNote = null }
+
     /** The settings switch: turning it off wakes a paused screen at once. */
     fun setIdlePowerSave(on: Boolean) {
         VScreenStore.setIdlePowerSave(on)
@@ -836,6 +840,7 @@ object BackgroundOperation {
 
     /** 1.4.2-beta4: the user's own "close screen" (full screen page): always allowed, a takeover included. */
     fun userRelease(sessionId: String) {
+        if (sessionId == Live.SESSION) Live.end()
         if (_state.value.ownerSessionId == sessionId) { Control.bump(); releaseScreen(tr(S.background_operation_you_closed_the_screen)) }
     }
 
@@ -845,6 +850,7 @@ object BackgroundOperation {
      */
     fun releaseOwnerForHandover(sessionId: String) {
         if (sessionId.isEmpty()) return
+        if (sessionId == Live.SESSION) Live.end()
         // Detach the live display before draining the old turn. A late completion has no owner to resume.
         controlChange(agentAllowedAfter = true) { st ->
             if (st.ownerSessionId == sessionId) {
@@ -879,6 +885,7 @@ object BackgroundOperation {
      */
     fun endCurrentRun(reason: String = tr(S.background_operation_you_closed_the_screen)) {
         val owner = _state.value.ownerSessionId
+        if (owner == Live.SESSION) Live.end()
         _state.update { it.copy(windowHidden = false, userStopped = false, stoppedAt = 0L) }
         if (owner != null && ManualScreen.isManual(owner)) {
             ManualScreen.end { Control.bump(); releaseScreen(reason) }
@@ -1323,7 +1330,7 @@ object BackgroundOperation {
     /** 1.1: BUSY says who owns the screen, when it will be free by itself, and how the owner frees it now. */
     private fun busy(owner: String?, sid: String): ActionError = com.kilon.agentvscreen.host.Needs.refused(sid, owner).let { busyError(owner) }
 
-    private fun busyError(owner: String?): ActionError = if (ManualScreen.isManual(owner)) ActionError("BUSY",
+    internal fun busyError(owner: String?): ActionError = if (ManualScreen.isManual(owner)) ActionError("BUSY",
         data = org.json.JSONObject().put("owner", "user").put("frees_in_s", org.json.JSONObject.NULL),
         message = tr(S.background_operation_the_user_is_using_an)) else ActionError("BUSY",
         data = org.json.JSONObject().put("owner", owner ?: org.json.JSONObject.NULL)
@@ -1440,7 +1447,7 @@ object BackgroundOperation {
         runCatching { ensureUpright(d) }.onFailure { AppLogger.warning(TAG, "orientation check failed: ${it.message}") }
         // 1.4.0-beta14 (test: collect stopped after one screen while the screen had gone to sleep): every command on
         // the screen wakes it first, here, not only the ones that remembered to (act, look).
-        VScreenAwake.ensure(d)
+        awakeNote = VScreenAwake.ensure(d)?.let { d.displayId to it }
         // v27 IME guard: the system focus (and with it the keyboard) belongs to the user's screen.
         val focus0 = if (!isRead && !describe.startsWith(tr(S.background_operation_relay))) focusedNow() else null
         _state.update { it.copy(operating = true, action = describe.take(24)) }
